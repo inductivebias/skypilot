@@ -438,7 +438,7 @@ it('renders one unified per-context table without a Requestable column', () => {
 
   const table = container.querySelector('table');
   expect(table).toHaveTextContent('deploy-lambda-1');
-  expect(table).toHaveTextContent('GPU Type');
+  expect(table).toHaveTextContent('Node Type');
   expect(table).toHaveTextContent('0 of 8 free');
   expect(table).not.toHaveTextContent('Requestable');
   expect(container.querySelectorAll('table')).toHaveLength(1);
@@ -503,6 +503,13 @@ it('separates mixed GKE node pools into GPU, CPU jobs, and system capacity', () 
     {
       node_name: 'gpu-node',
       node_pool: 'deploy-a100-4',
+      instance_type: 'a2-highgpu-2g',
+      autoscaling: {
+        node_pool: 'deploy-a100-4',
+        current_nodes: 1,
+        min_nodes: 0,
+        max_nodes: 20,
+      },
       gpu_name: 'A100',
       gpu_total: 2,
       gpu_free: 1,
@@ -513,6 +520,13 @@ it('separates mixed GKE node pools into GPU, CPU jobs, and system capacity', () 
     {
       node_name: 'cpu-jobs-node',
       node_pool: 'deploy-gke-us-central1-cpu',
+      instance_type: 'e2-standard-16',
+      autoscaling: {
+        node_pool: 'deploy-gke-us-central1-cpu',
+        current_nodes: 1,
+        min_nodes: 1,
+        max_nodes: 50,
+      },
       gpu_name: '-',
       gpu_total: 0,
       gpu_free: 0,
@@ -530,6 +544,7 @@ it('separates mixed GKE node pools into GPU, CPU jobs, and system capacity', () 
     {
       node_name: 'system-node',
       node_pool: 'default-pool',
+      instance_type: 'e2-medium',
       gpu_name: '-',
       gpu_total: 0,
       gpu_free: 0,
@@ -549,7 +564,6 @@ it('separates mixed GKE node pools into GPU, CPU jobs, and system capacity', () 
       gpu_requestable_qty_per_node: 2,
     },
   ];
-
   expect(groupKubernetesNodePools(nodes, gpus)).toEqual([
     expect.objectContaining({
       nodePool: 'default-pool',
@@ -581,11 +595,16 @@ it('separates mixed GKE node pools into GPU, CPU jobs, and system capacity', () 
   );
 
   expect(screen.getByText('Node Pool')).toBeInTheDocument();
+  expect(screen.getByText('Node Type')).toBeInTheDocument();
   expect(screen.getAllByText('deploy-a100-4')).toHaveLength(2);
   expect(screen.getAllByText('deploy-gke-us-central1-cpu')).toHaveLength(2);
   expect(screen.getAllByText('default-pool')).toHaveLength(2);
   expect(screen.getAllByText(/CPU jobs pool/)).toHaveLength(2);
   expect(screen.getAllByText(/CPU system pool/)).toHaveLength(2);
+  expect(screen.getAllByText(/e2-standard-16/)).toHaveLength(2);
+  expect(screen.getAllByText(/1 min · 50 max/)).toHaveLength(2);
+  expect(screen.getByText(/a2-highgpu-2g/)).toBeInTheDocument();
+  expect(screen.getByTitle('1 current · 50 max')).toBeInTheDocument();
 });
 
 it('reports a ready jobs-only node as healthy and shows its restriction', () => {

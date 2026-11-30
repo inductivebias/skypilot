@@ -118,7 +118,7 @@ class KubernetesNodeInfo:
 class KubernetesAutoscalingCapacity:
     """One autoscaled Kubernetes node pool's live capacity bounds."""
     node_pool: str
-    accelerator_type: str
+    accelerator_type: Optional[str]
     accelerators_per_node: int
     current_nodes: int
     min_nodes: int
@@ -130,6 +130,8 @@ class KubernetesAutoscalingCapacity:
     in_progress_nodes: Optional[int] = None
     # The provider's exact capacity condition, when available.
     capacity_condition: Optional[Dict[str, str]] = None
+    # Provider machine type for this node pool, when available.
+    instance_type: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {

@@ -383,7 +383,7 @@ def test_get_kubernetes_node_info():
     mock_cpu_node_1 = mock.MagicMock()
     mock_cpu_node_1.metadata.name = 'node-4'
     mock_cpu_node_1.metadata.labels = {
-        'cloud.google.com/gke-nodepool': 'deploy-gke-us-central1-cpu'
+        'cloud.google.com/gke-nodepool': 'deploy-gke-us-central1-cpu',
     }
     mock_cpu_node_1.status.allocatable = {'cpu': '4', 'memory': '16Gi'}
     mock_cpu_node_1.status.addresses = [
@@ -813,7 +813,7 @@ def test_gke_autoscaler_matches_rtxpro6000_node_pool():
         node_pool_accelerators, 'RTXPRO6000', 8)
 
 
-def test_gke_autoscaling_capacity_reads_all_enabled_gpu_pools():
+def test_gke_autoscaling_capacity_reads_all_enabled_pools():
     cluster = {
         'nodePools': [{
             'name': 'a100-1',
@@ -822,6 +822,7 @@ def test_gke_autoscaling_capacity_reads_all_enabled_gpu_pools():
                 'totalMaxNodeCount': 10,
             },
             'config': {
+                'machineType': 'a2-highgpu-1g',
                 'accelerators': [{
                     'acceleratorType': 'nvidia-tesla-a100',
                     'acceleratorCount': '1',
@@ -835,6 +836,7 @@ def test_gke_autoscaling_capacity_reads_all_enabled_gpu_pools():
                 'totalMaxNodeCount': 10,
             },
             'config': {
+                'machineType': 'a2-highgpu-2g',
                 'accelerators': [{
                     'acceleratorType': 'nvidia-tesla-a100',
                     'acceleratorCount': '2',
@@ -846,6 +848,7 @@ def test_gke_autoscaling_capacity_reads_all_enabled_gpu_pools():
                 'enabled': False,
             },
             'config': {
+                'machineType': 'a2-highgpu-4g',
                 'accelerators': [{
                     'acceleratorType': 'nvidia-tesla-a100',
                     'acceleratorCount': '4',
@@ -857,7 +860,9 @@ def test_gke_autoscaling_capacity_reads_all_enabled_gpu_pools():
                 'enabled': True,
                 'totalMaxNodeCount': 5,
             },
-            'config': {},
+            'config': {
+                'machineType': 'e2-standard-16',
+            },
         }]
     }
     service = mock.MagicMock()
@@ -881,6 +886,7 @@ def test_gke_autoscaling_capacity_reads_all_enabled_gpu_pools():
         'current_nodes': 1,
         'min_nodes': 0,
         'max_nodes': 10,
+        'instance_type': 'a2-highgpu-1g',
     }, {
         'node_pool': 'a100-2',
         'accelerator_type': 'A100',
@@ -888,6 +894,14 @@ def test_gke_autoscaling_capacity_reads_all_enabled_gpu_pools():
         'current_nodes': 2,
         'min_nodes': 1,
         'max_nodes': 10,
+        'instance_type': 'a2-highgpu-2g',
+    }, {
+        'node_pool': 'cpu-only',
+        'accelerators_per_node': 0,
+        'current_nodes': 0,
+        'min_nodes': 0,
+        'max_nodes': 5,
+        'instance_type': 'e2-standard-16',
     }]
 
 

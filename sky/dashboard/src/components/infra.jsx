@@ -288,12 +288,14 @@ export function groupKubernetesNodePools(nodes, gpuList) {
     .forEach((pool) => {
       poolNames.add(pool);
     });
-
   return Array.from(poolNames)
     .sort()
     .map((nodePool) => {
       const poolNodes = nodes.filter((node) => node.node_pool === nodePool);
       const poolGpus = gpuList.filter((gpu) => gpu.node_pool === nodePool);
+      const autoscaling = poolNodes.find(
+        (node) => node.autoscaling
+      )?.autoscaling;
       const hasGpu =
         poolNodes.some((node) => (node.gpu_total || 0) > 0) ||
         poolGpus.some(
@@ -309,6 +311,11 @@ export function groupKubernetesNodePools(nodes, gpuList) {
         label,
         nodes: poolNodes,
         typeAgg: aggregateGpuTypes(poolGpus),
+        autoscaling: autoscaling || null,
+        instanceType:
+          autoscaling?.instance_type ||
+          poolNodes.find((node) => node.instance_type)?.instance_type ||
+          null,
       };
     });
 }
@@ -1083,7 +1090,7 @@ export function InfrastructureSection({
                     </th>
                   )}
                   <th className="p-3 text-left font-medium text-gray-600 whitespace-nowrap">
-                    GPU Type
+                    Node Type
                   </th>
                   <th className="p-3 text-left font-medium text-gray-600 whitespace-nowrap">
                     GPUs
@@ -1170,7 +1177,21 @@ export function InfrastructureSection({
                         className={`${sharedCellClass} text-gray-500 tabular-nums whitespace-nowrap`}
                         rowSpan={rowSpan}
                       >
-                        {!hasNodeData ? <SkeletonBadge /> : pool.nodes.length}
+                        {!hasNodeData ? (
+                          <SkeletonBadge />
+                        ) : (
+                          <div>
+                            <div>{pool.nodes.length}</div>
+                            {pool.autoscaling && (
+                              <div className="text-[11px] text-gray-400">
+                                {pool.autoscaling.min_nodes.toLocaleString()}{' '}
+                                min ·{' '}
+                                {pool.autoscaling.max_nodes.toLocaleString()}{' '}
+                                max
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </td>
                     </>
                   );
@@ -1207,7 +1228,7 @@ export function InfrastructureSection({
                     );
                   };
 
-                  const renderGpuCells = (typeEntry) => {
+                  const renderGpuCells = (typeEntry, pool) => {
                     if (!hasGpuData) {
                       return (
                         <>
@@ -1224,11 +1245,33 @@ export function InfrastructureSection({
                       );
                     }
                     if (!typeEntry) {
+                      const currentNodes = pool.autoscaling?.current_nodes;
+                      const maxNodes = pool.autoscaling?.max_nodes;
+                      const currentPercent =
+                        Number.isFinite(currentNodes) && maxNodes > 0
+                          ? Math.min(100, (currentNodes / maxNodes) * 100)
+                          : 0;
                       return (
                         <>
-                          <td className="p-3 text-gray-400">-</td>
-                          <td className="p-3 text-gray-400">-</td>
-                          <td className="p-3 text-gray-400">-</td>
+                          <td className="p-3 text-gray-500">
+                            {pool.instanceType || '-'}
+                          </td>
+                          <td className="p-3 text-gray-400">Zero GPU</td>
+                          <td className="p-3">
+                            {pool.autoscaling ? (
+                              <div
+                                className="bg-gray-200/70 h-3.5 rounded overflow-hidden min-w-[140px]"
+                                title={`${currentNodes} current · ${maxNodes} max`}
+                              >
+                                <div
+                                  className="bg-green-600 h-full"
+                                  style={{ width: `${currentPercent}%` }}
+                                />
+                              </div>
+                            ) : (
+                              <span className="text-gray-400">-</span>
+                            )}
+                          </td>
                         </>
                       );
                     }
@@ -1370,7 +1413,10 @@ export function InfrastructureSection({
                           poolRows[0].pool,
                           poolRows[0].poolRowCount
                         )}
-                        {renderGpuCells(poolRows[0].typeEntry)}
+                        {renderGpuCells(
+                          poolRows[0].typeEntry,
+                          poolRows[0].pool
+                        )}
                         <td
                           className="w-0 p-0 whitespace-nowrap text-right align-top"
                           rowSpan={subRowCount}
@@ -1395,7 +1441,7 @@ export function InfrastructureSection({
                               poolRow.pool,
                               poolRow.poolRowCount
                             )}
-                          {renderGpuCells(poolRow.typeEntry)}
+                          {renderGpuCells(poolRow.typeEntry, poolRow.pool)}
                         </tr>
                       ))}
                     </React.Fragment>
@@ -1534,7 +1580,10 @@ export function InfrastructureSection({
                             </div>
                             <div className="text-[11px] text-gray-400">
                               {pool.label} · {pool.nodes.length}{' '}
-                              {pool.nodes.length === 1 ? 'node' : 'nodes'} ·{' '}
+                              {pool.nodes.length === 1 ? 'node' : 'nodes'}
+                              {pool.autoscaling &&
+                                ` · ${pool.autoscaling.min_nodes} min · ${pool.autoscaling.max_nodes} max`}
+                              {pool.instanceType && ` · ${pool.instanceType}`} ·{' '}
                               {formatCpu(
                                 calculateAggregatedResource(
                                   pool.nodes,

@@ -454,6 +454,9 @@ export async function getContextGPUData(context) {
     // Process node info into GPU summaries
     const gpuToData = {};
     const perNodeGPUs = [];
+    const poolAutoscaling = new Map(
+      autoscalingCapacity.map((capacity) => [capacity.node_pool, capacity])
+    );
 
     if (nodeInfoDict && Object.keys(nodeInfoDict).length > 0) {
       for (const nodeName in nodeInfoDict) {
@@ -462,6 +465,7 @@ export async function getContextGPUData(context) {
 
         const gpuName = nodeData['accelerator_type'] || '-';
         const nodePool = nodeData['node_pool'] || null;
+        const autoscaling = poolAutoscaling.get(nodePool) || null;
         const totalCount = nodeData['total']?.['accelerator_count'] || 0;
         const freeCount = nodeData['free']?.['accelerators_available'] || 0;
         const isNodeNotReady = isNodeNotReadyForGpus(nodeData);
@@ -476,6 +480,8 @@ export async function getContextGPUData(context) {
           is_cordoned: nodeData['is_cordoned'] === true,
           taints: nodeData['taints'] || [],
           node_pool: nodeData['node_pool'] || null,
+          instance_type: autoscaling?.instance_type || null,
+          autoscaling,
           context: context,
           ip_address: nodeData['ip_address'] || null,
           cpu_count: nodeData['cpu_count'] ?? null,

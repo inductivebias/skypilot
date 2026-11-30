@@ -4634,7 +4634,7 @@ def _get_karpenter_autoscaling_capacity(
 def _get_gke_autoscaling_capacity(
         context: str,
         nodes: List[Any]) -> List[models.KubernetesAutoscalingCapacity]:
-    """Read live bounds for every autoscaled GKE accelerator node pool."""
+    """Read live bounds for every autoscaled GKE node pool."""
     valid, project_id, location, cluster_name = (
         GKEAutoscaler._validate_context_name(  # pylint: disable=protected-access
             context))
@@ -4666,27 +4666,31 @@ def _get_gke_autoscaling_capacity(
     for node_pool in cluster.get('nodePools', []):
         if node_pool.get('autoscaling', {}).get('enabled') is not True:
             continue
-        accelerators = node_pool.get('config', {}).get('accelerators', [])
-        if len(accelerators) != 1:
+        config = node_pool.get('config', {})
+        accelerators = config.get('accelerators', [])
+        if len(accelerators) > 1:
             continue
-        accelerator = accelerators[0]
-        accelerator_type = accelerator.get('acceleratorType')
+        accelerator = accelerators[0] if accelerators else None
+        accelerator_type = (accelerator.get('acceleratorType')
+                            if accelerator is not None else None)
         try:
-            accelerators_per_node = int(accelerator.get('acceleratorCount', 0))
+            accelerators_per_node = (int(accelerator.get('acceleratorCount', 0))
+                                     if accelerator is not None else 0)
             min_nodes = _gke_total_node_bound(node_pool, 'min')
             max_nodes = _gke_total_node_bound(node_pool, 'max')
         except (TypeError, ValueError):
             logger.debug('Ignoring malformed GKE autoscaling bounds for %s',
                          node_pool.get('name', '<unnamed>'))
             continue
-        if (not accelerator_type or accelerators_per_node <= 0 or
+        if ((accelerator is not None and
+             (not accelerator_type or accelerators_per_node <= 0)) or
                 max_nodes < min_nodes):
             continue
         name = node_pool.get('name')
         if not isinstance(name, str) or not name:
             continue
         labels = {
-            **node_pool.get('config', {}).get('labels', {}),
+            **config.get('labels', {}),
             'cloud.google.com/gke-nodepool': name,
         }
         if not _autoscaling_pool_allowed_for_context(context, labels):
@@ -4696,11 +4700,13 @@ def _get_gke_autoscaling_capacity(
                 node_pool=name,
                 accelerator_type=(
                     GKELabelFormatter.get_accelerator_from_label_value(
-                        accelerator_type)),
+                        accelerator_type)
+                    if accelerator_type is not None else None),
                 accelerators_per_node=accelerators_per_node,
                 current_nodes=current_nodes[name],
                 min_nodes=min_nodes,
                 max_nodes=max_nodes,
+                instance_type=config.get('machineType'),
             ))
     return capacities
 

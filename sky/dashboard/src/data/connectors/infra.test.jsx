@@ -106,10 +106,21 @@ describe('getContextGPUData', () => {
                 free: { accelerators_available: 1 },
               },
             ]),
+            [
+              'cpu-node',
+              {
+                name: 'cpu-node',
+                node_pool: 'cpu',
+                accelerator_type: null,
+                total: { accelerator_count: 0 },
+                free: { accelerators_available: 0 },
+              },
+            ],
           ]),
           autoscaling_capacity: [
             {
               node_pool: 'a100-1',
+              instance_type: 'a2-highgpu-1g',
               accelerator_type: 'A100',
               accelerators_per_node: 1,
               current_nodes: 1,
@@ -131,6 +142,15 @@ describe('getContextGPUData', () => {
               current_nodes: 3,
               min_nodes: 1,
               max_nodes: 3,
+            },
+            {
+              node_pool: 'cpu',
+              accelerator_type: null,
+              accelerators_per_node: 0,
+              current_nodes: 1,
+              min_nodes: 1,
+              max_nodes: 50,
+              instance_type: 'e2-standard-16',
             },
           ],
         }),
@@ -167,7 +187,17 @@ describe('getContextGPUData', () => {
       }),
     ]);
     expect(result.perNodeGPUs[0]).toEqual(
-      expect.objectContaining({ node_pool: 'a100-1' })
+      expect.objectContaining({
+        node_pool: 'a100-1',
+        instance_type: 'a2-highgpu-1g',
+      })
+    );
+    expect(result.perNodeGPUs).toContainEqual(
+      expect.objectContaining({
+        node_pool: 'cpu',
+        instance_type: 'e2-standard-16',
+        autoscaling: expect.objectContaining({ min_nodes: 1, max_nodes: 50 }),
+      })
     );
   });
 
