@@ -2,9 +2,11 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import {
   aggregateGPUsForContexts,
   buildNodeJobRows,
+  ContextDetails,
   DirectVMInfrastructure,
   getNodeJobInfrastructureOptions,
   GpuTypeSummaryStrip,
+  groupKubernetesNodePools,
   InfrastructureSection,
   NodeJobHistory,
   paginateNodeJobRows,
@@ -493,6 +495,127 @@ it('shows Kubernetes jobs, pending pods, and provider queue demand', () => {
   expect(screen.getAllByText('Waiting for provider capacity')).toHaveLength(2);
   expect(screen.getByText('Pending pods')).toBeInTheDocument();
   expect(screen.getByText('Queued nodes')).toBeInTheDocument();
+});
+
+it('separates mixed GKE node pools into GPU, CPU jobs, and system capacity', () => {
+  const context = 'gke_project_us-central1-a_cluster';
+  const nodes = [
+    {
+      node_name: 'gpu-node',
+      node_pool: 'deploy-a100-4',
+      gpu_name: 'A100',
+      gpu_total: 2,
+      gpu_free: 1,
+      cpu_count: 24,
+      memory_gb: 167,
+      taints: [],
+    },
+    {
+      node_name: 'cpu-jobs-node',
+      node_pool: 'deploy-gke-us-central1-cpu',
+      gpu_name: '-',
+      gpu_total: 0,
+      gpu_free: 0,
+      cpu_count: 16,
+      memory_gb: 64,
+      taints: [
+        {
+          key: 'workload',
+          value: 'jobs',
+          effect: 'NoSchedule',
+          tolerated: false,
+        },
+      ],
+    },
+    {
+      node_name: 'system-node',
+      node_pool: 'default-pool',
+      gpu_name: '-',
+      gpu_total: 0,
+      gpu_free: 0,
+      cpu_count: 2,
+      memory_gb: 8,
+      taints: [],
+    },
+  ];
+  const gpus = [
+    {
+      context,
+      node_pool: 'deploy-a100-4',
+      gpu_name: 'A100',
+      gpu_total: 2,
+      gpu_free: 1,
+      gpu_not_ready: 0,
+      gpu_requestable_qty_per_node: 2,
+    },
+  ];
+
+  expect(groupKubernetesNodePools(nodes, gpus)).toEqual([
+    expect.objectContaining({
+      nodePool: 'default-pool',
+      label: 'CPU system pool',
+    }),
+    expect.objectContaining({ nodePool: 'deploy-a100-4', label: 'GPU pool' }),
+    expect.objectContaining({
+      nodePool: 'deploy-gke-us-central1-cpu',
+      label: 'CPU jobs pool',
+    }),
+  ]);
+
+  render(
+    <InfrastructureSection
+      title="Kubernetes"
+      isLoading={false}
+      isDataLoaded={true}
+      contexts={[context]}
+      gpus={gpus}
+      groupedPerContextGPUs={{ [context]: gpus }}
+      groupedPerNodeGPUs={{ [context]: nodes }}
+      handleContextClick={() => {}}
+      jobsData={{ [`kubernetes/${context}`]: { jobs: 1 } }}
+      demandByContext={{ [context]: null }}
+      isJobsDataLoading={false}
+      loadedContexts={new Set([context])}
+      isInitialLoad={false}
+    />
+  );
+
+  expect(screen.getByText('Node Pool')).toBeInTheDocument();
+  expect(screen.getAllByText('deploy-a100-4')).toHaveLength(2);
+  expect(screen.getAllByText('deploy-gke-us-central1-cpu')).toHaveLength(2);
+  expect(screen.getAllByText('default-pool')).toHaveLength(2);
+  expect(screen.getAllByText(/CPU jobs pool/)).toHaveLength(2);
+  expect(screen.getAllByText(/CPU system pool/)).toHaveLength(2);
+});
+
+it('reports a ready jobs-only node as healthy and shows its restriction', () => {
+  render(
+    <ContextDetails
+      contextName="gke_project_us-central1-a_cluster"
+      gpusInContext={[]}
+      nodesInContext={[
+        {
+          node_name: 'cpu-jobs-node',
+          gpu_name: '-',
+          gpu_total: 0,
+          gpu_free: 0,
+          is_ready: true,
+          is_cordoned: false,
+          taints: [
+            {
+              key: 'workload',
+              value: 'jobs',
+              effect: 'NoSchedule',
+              tolerated: false,
+            },
+          ],
+        },
+      ]}
+    />
+  );
+
+  expect(screen.getByText('Healthy')).toBeInTheDocument();
+  expect(screen.getByText('NoSchedule: workload=jobs')).toBeInTheDocument();
 });
 
 describe('node job history', () => {

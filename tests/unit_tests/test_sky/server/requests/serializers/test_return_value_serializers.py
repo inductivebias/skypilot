@@ -155,6 +155,34 @@ class TestSerializeKubernetesNodeInfo:
     @mock.patch(
         'sky.server.requests.serializers.return_value_serializers.versions.get_remote_api_version'
     )
+    def test_node_pool_requires_api_version_63(self, mock_get_version):
+        data = {
+            'node_info_dict': {
+                'cpu-node': {
+                    'name': 'cpu-node',
+                    'node_pool': 'deploy-gke-us-central1-cpu',
+                }
+            },
+            'hint': '',
+        }
+        mock_get_version.return_value = 62
+
+        old_result = return_value_serializers.serialize_kubernetes_node_info(
+            copy.deepcopy(data))
+
+        assert 'node_pool' not in json.loads(
+            old_result)['node_info_dict']['cpu-node']
+        mock_get_version.return_value = 63
+
+        new_result = return_value_serializers.serialize_kubernetes_node_info(
+            copy.deepcopy(data))
+
+        assert (json.loads(new_result)['node_info_dict']['cpu-node']
+                ['node_pool'] == 'deploy-gke-us-central1-cpu')
+
+    @mock.patch(
+        'sky.server.requests.serializers.return_value_serializers.versions.get_remote_api_version'
+    )
     def test_custom_resource_requires_api_version_58(self, mock_get_version):
         data = {
             'node_info_dict': {},

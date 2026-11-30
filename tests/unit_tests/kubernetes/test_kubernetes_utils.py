@@ -382,7 +382,9 @@ def test_get_kubernetes_node_info():
     # Test case 5: CPU-only nodes
     mock_cpu_node_1 = mock.MagicMock()
     mock_cpu_node_1.metadata.name = 'node-4'
-    mock_cpu_node_1.metadata.labels = {}
+    mock_cpu_node_1.metadata.labels = {
+        'cloud.google.com/gke-nodepool': 'deploy-gke-us-central1-cpu'
+    }
     mock_cpu_node_1.status.allocatable = {'cpu': '4', 'memory': '16Gi'}
     mock_cpu_node_1.status.addresses = [
         mock.MagicMock(type='InternalIP', address='10.0.0.1')
@@ -413,6 +415,8 @@ def test_get_kubernetes_node_info():
         assert isinstance(node_info, models.KubernetesNodesInfo)
         assert len(node_info.node_info_dict) == 2
         assert node_info.node_info_dict['node-4'].accelerator_type is None
+        assert (node_info.node_info_dict['node-4'].node_pool ==
+                'deploy-gke-us-central1-cpu')
         assert node_info.node_info_dict['node-4'].total[
             'accelerator_count'] == 0
         assert node_info.node_info_dict['node-4'].free[

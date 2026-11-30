@@ -110,6 +110,8 @@ class KubernetesNodeInfo:
     # taint is matched by an entry in the configured
     # `kubernetes.pod_config.spec.tolerations`).
     taints: Optional[List[Dict[str, Any]]] = None
+    # Provider node-pool name when exposed as a Kubernetes node label.
+    node_pool: Optional[str] = None
 
 
 @dataclasses.dataclass

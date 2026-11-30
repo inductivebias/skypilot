@@ -4928,6 +4928,8 @@ def get_kubernetes_node_info(
             exclude_keys=get_handled_taint_keys(),
             exclude_key_prefixes=_ROLE_TAINT_KEY_PREFIXES,
             tolerations=configured_tolerations)
+        node_pool = (node.metadata.labels or
+                     {}).get('cloud.google.com/gke-nodepool')
         # A node is "tainted" (un-schedulable from a taint perspective) only if
         # it has at least one taint not tolerated by the configured pod
         # tolerations. Without configured tolerations, every retained taint has
@@ -4948,6 +4950,7 @@ def get_kubernetes_node_info(
                 is_ready=node_is_ready,
                 is_cordoned=node.is_cordoned(),
                 taints=node_taints,
+                node_pool=node_pool,
             )
             continue
 
@@ -4980,6 +4983,7 @@ def get_kubernetes_node_info(
             is_ready=node_is_ready,
             is_cordoned=node.is_cordoned(),
             taints=node_taints,
+            node_pool=node_pool,
         )
     hint = ''
     if has_multi_host_tpu:
