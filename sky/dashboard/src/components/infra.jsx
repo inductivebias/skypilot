@@ -419,6 +419,57 @@ const CleanUtilizationBar = ({
   );
 };
 
+const NodeAutoscalingCapacity = ({ autoscaling }) => {
+  const currentNodes = autoscaling.current_nodes;
+  const minNodes = autoscaling.min_nodes;
+  const maxNodes = autoscaling.max_nodes;
+
+  return (
+    <div className="tabular-nums whitespace-nowrap">
+      <div
+        className="text-gray-500"
+        aria-label={`${currentNodes.toLocaleString()} of ${maxNodes.toLocaleString()} nodes`}
+      >
+        <span className="font-semibold text-gray-600">
+          {currentNodes.toLocaleString()}
+        </span>{' '}
+        of {maxNodes.toLocaleString()} nodes
+      </div>
+      <div className="text-[11px] text-gray-400">
+        {minNodes.toLocaleString()} min · {maxNodes.toLocaleString()} max
+      </div>
+    </div>
+  );
+};
+
+const NodeAutoscalingBar = ({ autoscaling }) => {
+  const currentNodes = autoscaling.current_nodes;
+  const maxNodes = autoscaling.max_nodes;
+  const headroom = Math.max(0, maxNodes - currentNodes);
+  const percent = (value) => (maxNodes > 0 ? (value / maxNodes) * 100 : 0);
+
+  return (
+    <div className="flex h-3.5 min-w-[140px] overflow-hidden rounded">
+      {currentNodes > 0 && (
+        <div
+          className="h-full bg-green-600"
+          style={{ width: `${percent(currentNodes)}%` }}
+          title={`${currentNodes.toLocaleString()} current ${
+            currentNodes === 1 ? 'node' : 'nodes'
+          }`}
+        />
+      )}
+      {headroom > 0 && (
+        <div
+          className="h-full bg-gray-400"
+          style={{ width: `${percent(headroom)}%` }}
+          title={`${headroom.toLocaleString()} autoscaling headroom`}
+        />
+      )}
+    </div>
+  );
+};
+
 // Aggregated per-GPU-type summary rendered above the unified infrastructure
 // table: one compact card per GPU type (type name + free/total count + a slim
 // segmented utilization bar). Hover the bar for the allocated / not-ready /
@@ -1093,7 +1144,7 @@ export function InfrastructureSection({
                     Node Type
                   </th>
                   <th className="p-3 text-left font-medium text-gray-600 whitespace-nowrap">
-                    GPUs
+                    {!isSSH && !isSlurm ? 'Capacity' : 'GPUs'}
                   </th>
                   {/* Fixed 20% share: the bar reads at a consistent scale and
                       the remaining columns arrange around it. */}
@@ -1182,7 +1233,7 @@ export function InfrastructureSection({
                         ) : (
                           <div>
                             <div>{pool.nodes.length}</div>
-                            {pool.autoscaling && (
+                            {pool.autoscaling && pool.typeAgg.length > 0 && (
                               <div className="text-[11px] text-gray-400">
                                 {pool.autoscaling.min_nodes.toLocaleString()}{' '}
                                 min ·{' '}
@@ -1245,29 +1296,25 @@ export function InfrastructureSection({
                       );
                     }
                     if (!typeEntry) {
-                      const currentNodes = pool.autoscaling?.current_nodes;
-                      const maxNodes = pool.autoscaling?.max_nodes;
-                      const currentPercent =
-                        Number.isFinite(currentNodes) && maxNodes > 0
-                          ? Math.min(100, (currentNodes / maxNodes) * 100)
-                          : 0;
                       return (
                         <>
                           <td className="p-3 text-gray-500">
                             {pool.instanceType || '-'}
                           </td>
-                          <td className="p-3 text-gray-400">Zero GPU</td>
                           <td className="p-3">
                             {pool.autoscaling ? (
-                              <div
-                                className="bg-gray-200/70 h-3.5 rounded overflow-hidden min-w-[140px]"
-                                title={`${currentNodes} current · ${maxNodes} max`}
-                              >
-                                <div
-                                  className="bg-green-600 h-full"
-                                  style={{ width: `${currentPercent}%` }}
-                                />
-                              </div>
+                              <NodeAutoscalingCapacity
+                                autoscaling={pool.autoscaling}
+                              />
+                            ) : (
+                              <span className="text-gray-400">Zero GPU</span>
+                            )}
+                          </td>
+                          <td className="p-3">
+                            {pool.autoscaling ? (
+                              <NodeAutoscalingBar
+                                autoscaling={pool.autoscaling}
+                              />
                             ) : (
                               <span className="text-gray-400">-</span>
                             )}

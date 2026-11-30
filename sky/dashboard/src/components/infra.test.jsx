@@ -596,6 +596,7 @@ it('separates mixed GKE node pools into GPU, CPU jobs, and system capacity', () 
 
   expect(screen.getByText('Node Pool')).toBeInTheDocument();
   expect(screen.getByText('Node Type')).toBeInTheDocument();
+  expect(screen.getByText('Capacity')).toBeInTheDocument();
   expect(screen.getAllByText('deploy-a100-4')).toHaveLength(2);
   expect(screen.getAllByText('deploy-gke-us-central1-cpu')).toHaveLength(2);
   expect(screen.getAllByText('default-pool')).toHaveLength(2);
@@ -604,7 +605,11 @@ it('separates mixed GKE node pools into GPU, CPU jobs, and system capacity', () 
   expect(screen.getAllByText(/e2-standard-16/)).toHaveLength(2);
   expect(screen.getAllByText(/1 min · 50 max/)).toHaveLength(2);
   expect(screen.getByText(/a2-highgpu-2g/)).toBeInTheDocument();
-  expect(screen.getByTitle('1 current · 50 max')).toBeInTheDocument();
+  expect(screen.getByLabelText('1 of 50 nodes')).toBeInTheDocument();
+  expect(screen.getByTitle('1 current node')).toHaveClass('bg-green-600');
+  expect(screen.getByTitle('49 autoscaling headroom')).toHaveClass(
+    'bg-gray-400'
+  );
 });
 
 it('reports a ready jobs-only node as healthy and shows its restriction', () => {
