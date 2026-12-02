@@ -219,8 +219,10 @@ class KubernetesNodesInfo:
             hint=data['hint'],
             custom_resource=data.get('custom_resource'),
             autoscaling_capacity=[
-                KubernetesAutoscalingCapacity(**capacity)
-                for capacity in data.get('autoscaling_capacity', [])
+                KubernetesAutoscalingCapacity(**{
+                    'accelerator_type': None,
+                    **capacity,
+                }) for capacity in data.get('autoscaling_capacity', [])
             ],
             pod_allocations=(None if data.get('pod_allocations') is None else [
                 KubernetesPodAllocation(**allocation)
