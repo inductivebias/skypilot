@@ -227,6 +227,99 @@ export function aggregateGPUsForContexts(perContextGPUs, contexts) {
   });
 }
 
+function aggregateGpuTypes(gpuList) {
+  const byType = new Map();
+  gpuList.forEach((gpu) => {
+    const name = canonicalizeGpuName(gpu.gpu_name);
+    const prev = byType.get(name) || {
+      gpu_name: name,
+      gpu_total: 0,
+      gpu_free: 0,
+      gpu_not_ready: 0,
+      requestableQtys: new Set(),
+    };
+    prev.gpu_total += gpu.gpu_total || 0;
+    prev.gpu_free += gpu.gpu_free || 0;
+    prev.gpu_not_ready += gpu.gpu_not_ready || 0;
+    if (Number.isFinite(gpu.gpu_min) && Number.isFinite(gpu.gpu_max)) {
+      prev.gpu_min = (prev.gpu_min || 0) + gpu.gpu_min;
+      prev.gpu_max = (prev.gpu_max || 0) + gpu.gpu_max;
+    }
+    if (gpu.gpu_requestable_qty_per_node !== undefined) {
+      prev.requestableQtys.add(gpu.gpu_requestable_qty_per_node);
+    }
+    byType.set(name, prev);
+  });
+  return Array.from(byType.values()).map((gpu) => {
+    if (gpu.requestableQtys.size !== 1) return gpu;
+    return {
+      ...gpu,
+      gpu_requestable_qty_per_node: Array.from(gpu.requestableQtys)[0],
+    };
+  });
+}
+
+function isJobsNodePool(nodes) {
+  return nodes.some((node) =>
+    (node.taints || []).some(
+      (taint) => taint?.key === 'workload' && taint?.value === 'jobs'
+    )
+  );
+}
+
+export function groupKubernetesNodePools(nodes, gpuList) {
+  if (!nodes.some((node) => node.node_pool)) {
+    return [
+      {
+        nodePool: null,
+        label: null,
+        nodes,
+        typeAgg: aggregateGpuTypes(gpuList),
+      },
+    ];
+  }
+
+  const poolNames = new Set(
+    nodes.map((node) => node.node_pool).filter(Boolean)
+  );
+  gpuList
+    .map((gpu) => gpu.node_pool)
+    .filter(Boolean)
+    .forEach((pool) => {
+      poolNames.add(pool);
+    });
+  return Array.from(poolNames)
+    .sort()
+    .map((nodePool) => {
+      const poolNodes = nodes.filter((node) => node.node_pool === nodePool);
+      const poolGpus = gpuList.filter((gpu) => gpu.node_pool === nodePool);
+      const autoscaling = poolNodes.find(
+        (node) => node.autoscaling
+      )?.autoscaling;
+      const hasGpu =
+        poolNodes.some((node) => (node.gpu_total || 0) > 0) ||
+        poolGpus.some(
+          (gpu) => (gpu.gpu_total || 0) > 0 || (gpu.gpu_max || 0) > 0
+        );
+      const label = hasGpu
+        ? 'GPU pool'
+        : isJobsNodePool(poolNodes)
+          ? 'CPU jobs pool'
+          : 'CPU system pool';
+      return {
+        nodePool,
+        label,
+        nodes: poolNodes,
+        typeAgg: aggregateGpuTypes(poolGpus),
+        autoscaling: autoscaling || null,
+        instanceType:
+          autoscaling?.instance_type ||
+          poolNodes.find((node) => node.instance_type)?.instance_type ||
+          null,
+      };
+    });
+}
+
 // Skeleton badge for loading cells - replaces CircularProgress size={12}
 const SkeletonBadge = () => (
   <span className="px-2 py-0.5 bg-muted rounded text-xs font-medium inline-flex items-center">
@@ -322,6 +415,57 @@ const CleanUtilizationBar = ({
         const el = segment(valueByKey[s.key], s.label, s.colorClass);
         return el ? [React.cloneElement(el, { key: s.key })] : [];
       })}
+    </div>
+  );
+};
+
+const NodeAutoscalingCapacity = ({ autoscaling }) => {
+  const currentNodes = autoscaling.current_nodes;
+  const minNodes = autoscaling.min_nodes;
+  const maxNodes = autoscaling.max_nodes;
+
+  return (
+    <div className="tabular-nums whitespace-nowrap">
+      <div
+        className="text-gray-500"
+        aria-label={`${currentNodes.toLocaleString()} of ${maxNodes.toLocaleString()} nodes`}
+      >
+        <span className="font-semibold text-gray-600">
+          {currentNodes.toLocaleString()}
+        </span>{' '}
+        of {maxNodes.toLocaleString()} nodes
+      </div>
+      <div className="text-[11px] text-gray-400">
+        {minNodes.toLocaleString()} min · {maxNodes.toLocaleString()} max
+      </div>
+    </div>
+  );
+};
+
+const NodeAutoscalingBar = ({ autoscaling }) => {
+  const currentNodes = autoscaling.current_nodes;
+  const maxNodes = autoscaling.max_nodes;
+  const headroom = Math.max(0, maxNodes - currentNodes);
+  const percent = (value) => (maxNodes > 0 ? (value / maxNodes) * 100 : 0);
+
+  return (
+    <div className="flex h-3.5 min-w-[140px] overflow-hidden rounded">
+      {currentNodes > 0 && (
+        <div
+          className="h-full bg-green-600"
+          style={{ width: `${percent(currentNodes)}%` }}
+          title={`${currentNodes.toLocaleString()} current ${
+            currentNodes === 1 ? 'node' : 'nodes'
+          }`}
+        />
+      )}
+      {headroom > 0 && (
+        <div
+          className="h-full bg-gray-400"
+          style={{ width: `${percent(headroom)}%` }}
+          title={`${headroom.toLocaleString()} autoscaling headroom`}
+        />
+      )}
     </div>
   );
 };
@@ -826,37 +970,11 @@ export function InfrastructureSection({
     const gpuList = groupedPerContextGPUs[context] || [];
     const nodes = groupedPerNodeGPUs[context] || [];
 
-    // Aggregate this context's GPUs by canonical type — one entry per type, so a
-    // context with H100s and B200s shows one bar per type, not a mixed number.
-    const byType = new Map();
-    gpuList.forEach((gpu) => {
-      const name = canonicalizeGpuName(gpu.gpu_name);
-      const prev = byType.get(name) || {
-        gpu_name: name,
-        gpu_total: 0,
-        gpu_free: 0,
-        gpu_not_ready: 0,
-        requestableQtys: new Set(),
-      };
-      prev.gpu_total += gpu.gpu_total || 0;
-      prev.gpu_free += gpu.gpu_free || 0;
-      prev.gpu_not_ready += gpu.gpu_not_ready || 0;
-      if (Number.isFinite(gpu.gpu_min) && Number.isFinite(gpu.gpu_max)) {
-        prev.gpu_min = (prev.gpu_min || 0) + gpu.gpu_min;
-        prev.gpu_max = (prev.gpu_max || 0) + gpu.gpu_max;
-      }
-      if (gpu.gpu_requestable_qty_per_node !== undefined) {
-        prev.requestableQtys.add(gpu.gpu_requestable_qty_per_node);
-      }
-      byType.set(name, prev);
-    });
-    const typeAgg = Array.from(byType.values()).map((gpu) => {
-      if (gpu.requestableQtys.size !== 1) return gpu;
-      return {
-        ...gpu,
-        gpu_requestable_qty_per_node: Array.from(gpu.requestableQtys)[0],
-      };
-    });
+    const typeAgg = aggregateGpuTypes(gpuList);
+    const nodePools =
+      !isSSH && !isSlurm
+        ? groupKubernetesNodePools(nodes, gpuList)
+        : [{ nodePool: null, label: null, nodes, typeAgg }];
 
     const contextStatsKey = buildContextStatsKey(context, { isSSH, isSlurm });
     const stats = contextStats[contextStatsKey] || { clusters: 0, jobs: 0 };
@@ -886,6 +1004,7 @@ export function InfrastructureSection({
       gpuList,
       nodes,
       typeAgg,
+      nodePools,
       contextStatsKey,
       stats,
       demand,
@@ -998,6 +1117,11 @@ export function InfrastructureSection({
                   <th className="p-3 text-left font-medium text-gray-600 w-[25%]">
                     Name
                   </th>
+                  {!isSSH && !isSlurm && (
+                    <th className="p-3 text-left font-medium text-gray-600 whitespace-nowrap">
+                      Node Pool
+                    </th>
+                  )}
                   <th className="p-3 text-left font-medium text-gray-600 whitespace-nowrap">
                     Nodes
                   </th>
@@ -1017,10 +1141,10 @@ export function InfrastructureSection({
                     </th>
                   )}
                   <th className="p-3 text-left font-medium text-gray-600 whitespace-nowrap">
-                    GPU Type
+                    Node Type
                   </th>
                   <th className="p-3 text-left font-medium text-gray-600 whitespace-nowrap">
-                    GPUs
+                    {!isSSH && !isSlurm ? 'Capacity' : 'GPUs'}
                   </th>
                   {/* Fixed 20% share: the bar reads at a consistent scale and
                       the remaining columns arrange around it. */}
@@ -1037,6 +1161,7 @@ export function InfrastructureSection({
                   const {
                     nodes,
                     typeAgg,
+                    nodePools,
                     contextStatsKey,
                     stats,
                     demand,
@@ -1050,15 +1175,111 @@ export function InfrastructureSection({
                     workspaces,
                   } = deriveContextData(context);
 
-                  // One sub-row per GPU type; CPU-only contexts and contexts
-                  // still loading GPU data render a single row.
-                  const subRowCount = hasGpuData
-                    ? Math.max(1, typeAgg.length)
-                    : 1;
+                  const poolRows = nodePools.flatMap((pool) => {
+                    const poolTypes = hasGpuData
+                      ? pool.typeAgg.length > 0
+                        ? pool.typeAgg
+                        : [null]
+                      : [null];
+                    return poolTypes.map((typeEntry, poolTypeIndex) => ({
+                      pool,
+                      typeEntry,
+                      poolTypeIndex,
+                      poolRowCount: poolTypes.length,
+                    }));
+                  });
+                  const subRowCount = Math.max(1, poolRows.length);
                   const sharedCellClass =
                     subRowCount > 1 ? 'p-3 align-top' : 'p-3';
 
-                  const renderGpuCells = (typeEntry) => {
+                  const getPoolResources = (pool) => {
+                    const poolCpu = calculateAggregatedResource(
+                      pool.nodes,
+                      'cpu_count',
+                      true
+                    );
+                    const poolMemory = calculateAggregatedResource(
+                      pool.nodes,
+                      'memory_gb',
+                      true
+                    );
+                    return { poolCpu, poolMemory };
+                  };
+
+                  const renderPoolIdentityCells = (pool, rowSpan) => (
+                    <>
+                      {!isSSH && !isSlurm && (
+                        <td className={sharedCellClass} rowSpan={rowSpan}>
+                          {pool.nodePool ? (
+                            <div>
+                              <div className="font-medium text-gray-700">
+                                {pool.nodePool}
+                              </div>
+                              <div className="text-xs text-gray-400 mt-0.5">
+                                {pool.label}
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="text-gray-400">-</span>
+                          )}
+                        </td>
+                      )}
+                      <td
+                        className={`${sharedCellClass} text-gray-500 tabular-nums whitespace-nowrap`}
+                        rowSpan={rowSpan}
+                      >
+                        {!hasNodeData ? (
+                          <SkeletonBadge />
+                        ) : (
+                          <div>
+                            <div>{pool.nodes.length}</div>
+                            {pool.autoscaling && pool.typeAgg.length > 0 && (
+                              <div className="text-[11px] text-gray-400">
+                                {pool.autoscaling.min_nodes.toLocaleString()}{' '}
+                                min ·{' '}
+                                {pool.autoscaling.max_nodes.toLocaleString()}{' '}
+                                max
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                    </>
+                  );
+
+                  const renderPoolResourceCells = (pool, rowSpan) => {
+                    const { poolCpu, poolMemory } = getPoolResources(pool);
+                    return (
+                      <>
+                        {!isSlurm && (
+                          <td
+                            className={`${sharedCellClass} text-gray-500 tabular-nums whitespace-nowrap`}
+                            rowSpan={rowSpan}
+                          >
+                            {!hasNodeData ? (
+                              <SkeletonBadge />
+                            ) : (
+                              formatCpu(poolCpu)
+                            )}
+                          </td>
+                        )}
+                        {!isSlurm && (
+                          <td
+                            className={`${sharedCellClass} text-gray-500 tabular-nums whitespace-nowrap`}
+                            rowSpan={rowSpan}
+                          >
+                            {!hasNodeData ? (
+                              <SkeletonBadge />
+                            ) : (
+                              formatMemory(poolMemory)
+                            )}
+                          </td>
+                        )}
+                      </>
+                    );
+                  };
+
+                  const renderGpuCells = (typeEntry, pool) => {
                     if (!hasGpuData) {
                       return (
                         <>
@@ -1077,9 +1298,27 @@ export function InfrastructureSection({
                     if (!typeEntry) {
                       return (
                         <>
-                          <td className="p-3 text-gray-400">-</td>
-                          <td className="p-3 text-gray-400">-</td>
-                          <td className="p-3 text-gray-400">-</td>
+                          <td className="p-3 text-gray-500">
+                            {pool.instanceType || '-'}
+                          </td>
+                          <td className="p-3">
+                            {pool.autoscaling ? (
+                              <NodeAutoscalingCapacity
+                                autoscaling={pool.autoscaling}
+                              />
+                            ) : (
+                              <span className="text-gray-400">Zero GPU</span>
+                            )}
+                          </td>
+                          <td className="p-3">
+                            {pool.autoscaling ? (
+                              <NodeAutoscalingBar
+                                autoscaling={pool.autoscaling}
+                              />
+                            ) : (
+                              <span className="text-gray-400">-</span>
+                            )}
+                          </td>
                         </>
                       );
                     }
@@ -1199,12 +1438,10 @@ export function InfrastructureSection({
                             </div>
                           )}
                         </td>
-                        <td
-                          className={`${sharedCellClass} text-gray-500 tabular-nums whitespace-nowrap`}
-                          rowSpan={subRowCount}
-                        >
-                          {!hasNodeData ? <SkeletonBadge /> : nodes.length}
-                        </td>
+                        {renderPoolIdentityCells(
+                          poolRows[0].pool,
+                          poolRows[0].poolRowCount
+                        )}
                         {!isSSH && !isSlurm && (
                           <td className={sharedCellClass} rowSpan={subRowCount}>
                             {!hasNodeData || isJobsDataLoading ? (
@@ -1219,31 +1456,14 @@ export function InfrastructureSection({
                             )}
                           </td>
                         )}
-                        {!isSlurm && (
-                          <td
-                            className={`${sharedCellClass} text-gray-500 tabular-nums whitespace-nowrap`}
-                            rowSpan={subRowCount}
-                          >
-                            {!hasNodeData ? (
-                              <SkeletonBadge />
-                            ) : (
-                              formatCpu(aggregatedCpu)
-                            )}
-                          </td>
+                        {renderPoolResourceCells(
+                          poolRows[0].pool,
+                          poolRows[0].poolRowCount
                         )}
-                        {!isSlurm && (
-                          <td
-                            className={`${sharedCellClass} text-gray-500 tabular-nums whitespace-nowrap`}
-                            rowSpan={subRowCount}
-                          >
-                            {!hasNodeData ? (
-                              <SkeletonBadge />
-                            ) : (
-                              formatMemory(aggregatedMemory)
-                            )}
-                          </td>
+                        {renderGpuCells(
+                          poolRows[0].typeEntry,
+                          poolRows[0].pool
                         )}
-                        {renderGpuCells(hasGpuData ? typeAgg[0] : null)}
                         <td
                           className="w-0 p-0 whitespace-nowrap text-right align-top"
                           rowSpan={subRowCount}
@@ -1254,14 +1474,23 @@ export function InfrastructureSection({
                           />
                         </td>
                       </tr>
-                      {hasGpuData &&
-                        typeAgg
-                          .slice(1)
-                          .map((typeEntry) => (
-                            <tr key={`${context}-${typeEntry.gpu_name}`}>
-                              {renderGpuCells(typeEntry)}
-                            </tr>
-                          ))}
+                      {poolRows.slice(1).map((poolRow) => (
+                        <tr
+                          key={`${context}-${poolRow.pool.nodePool || 'all'}-${poolRow.typeEntry?.gpu_name || 'cpu'}-${poolRow.poolTypeIndex}`}
+                        >
+                          {poolRow.poolTypeIndex === 0 &&
+                            renderPoolIdentityCells(
+                              poolRow.pool,
+                              poolRow.poolRowCount
+                            )}
+                          {poolRow.poolTypeIndex === 0 &&
+                            renderPoolResourceCells(
+                              poolRow.pool,
+                              poolRow.poolRowCount
+                            )}
+                          {renderGpuCells(poolRow.typeEntry, poolRow.pool)}
+                        </tr>
+                      ))}
                     </React.Fragment>
                   );
                 })}
@@ -1275,6 +1504,7 @@ export function InfrastructureSection({
               const {
                 nodes,
                 typeAgg,
+                nodePools,
                 contextStatsKey,
                 stats,
                 demand,
@@ -1382,6 +1612,51 @@ export function InfrastructureSection({
                       </div>
                     ))}
                   </div>
+                  {!isSSH &&
+                    !isSlurm &&
+                    hasNodeData &&
+                    nodePools.some((pool) => pool.nodePool) && (
+                      <div className="border-t border-gray-100 pt-3 mb-3 space-y-2">
+                        {nodePools.map((pool) => (
+                          <div
+                            key={pool.nodePool || 'all'}
+                            className="rounded border border-gray-100 px-2.5 py-2"
+                          >
+                            <div className="text-xs font-medium text-gray-700">
+                              {pool.nodePool || 'Unassigned'}
+                            </div>
+                            <div className="text-[11px] text-gray-400">
+                              {pool.label} · {pool.nodes.length}{' '}
+                              {pool.nodes.length === 1 ? 'node' : 'nodes'}
+                              {pool.autoscaling &&
+                                ` · ${pool.autoscaling.min_nodes} min · ${pool.autoscaling.max_nodes} max`}
+                              {pool.instanceType && ` · ${pool.instanceType}`} ·{' '}
+                              {formatCpu(
+                                calculateAggregatedResource(
+                                  pool.nodes,
+                                  'cpu_count',
+                                  true
+                                )
+                              )}{' '}
+                              CPU ·{' '}
+                              {formatMemory(
+                                calculateAggregatedResource(
+                                  pool.nodes,
+                                  'memory_gb',
+                                  true
+                                )
+                              )}{' '}
+                              ·{' '}
+                              {pool.typeAgg.length > 0
+                                ? pool.typeAgg
+                                    .map((gpu) => gpu.gpu_name)
+                                    .join(', ')
+                                : 'Zero GPU'}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   {!isSSH && !isSlurm && hasNodeData && (
                     <KubernetesCapacityIssue demand={demand} />
                   )}
@@ -1723,15 +1998,16 @@ export function ContextDetails({
                       const taintsByEffect = {};
                       for (const taint of untoleratedTaints) {
                         const effect = taint.effect;
-                        const key = taint.key;
+                        const key = taint.value
+                          ? `${taint.key}=${taint.value}`
+                          : taint.key;
                         if (!taintsByEffect[effect]) {
                           taintsByEffect[effect] = [];
                         }
                         taintsByEffect[effect].push(key);
                       }
                       const taintStrs = Object.entries(taintsByEffect).map(
-                        ([effect, keys]) =>
-                          `${effect} Taint [${keys.join(', ')}]`
+                        ([effect, keys]) => `${effect}: ${keys.join(', ')}`
                       );
                       if (taintStrs.length > 0) {
                         taintInfo = taintStrs.join(', ');
@@ -1739,10 +2015,8 @@ export function ContextDetails({
                     }
 
                     const nodeStatusStr =
-                      statusInfo.length > 0 || taintInfo
-                        ? statusInfo.join(', ')
-                        : 'Healthy';
-                    const isNodeHealthy = statusInfo.length === 0 && !taintInfo;
+                      statusInfo.length > 0 ? statusInfo.join(', ') : 'Healthy';
+                    const isNodeHealthy = statusInfo.length === 0;
 
                     return (
                       <tr

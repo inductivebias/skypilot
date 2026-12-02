@@ -2182,8 +2182,8 @@ def _get_allocated_resources_by_node(
         - allocated_cpu_memory_by_node: Dict mapping node name to (allocated_cpu, allocated_memory_gb) tuple
         - pod_allocations: Scheduled accelerator requests with only the selected
           labels, or None when label projection was not requested.
-        - pod_observations: Accelerator pods, including unscheduled pods, with
-          selected labels and exact Kubernetes condition evidence.
+        - pod_observations: Accelerator pods and labeled zero-accelerator pods,
+          including unscheduled pods, with exact Kubernetes condition evidence.
     """
     if context is None:
         context = get_current_kube_config_context_name()
@@ -2241,7 +2241,8 @@ def _get_allocated_resources_by_node(
                 for key in pod_label_keys or []
                 if isinstance((value := pod.metadata.labels.get(key)), str)
             }
-            if pod_allocated_qty > 0 and pod_observations is not None:
+            if (pod_observations is not None and
+                (pod_allocated_qty > 0 or selected_labels)):
                 metadata = item_dict.get('metadata', {})
                 status = item_dict.get('status', {})
                 conditions = []
@@ -2374,7 +2375,7 @@ def get_allocated_resources_by_node_with_pod_labels(
 ) -> Tuple[Dict[str, int], Dict[str, Tuple[
         float, float]], List[models.KubernetesPodAllocation],
            List[models.KubernetesPodObservation]]:
-    """Get allocated resources plus selected labels for accelerator pods."""
+    """Get allocated resources plus selected evidence for labeled pods."""
     if (not pod_label_keys or len(pod_label_keys) > 16 or
             len(set(pod_label_keys)) != len(pod_label_keys) or
             any(not isinstance(key, str) or not key for key in pod_label_keys)):
@@ -4634,7 +4635,7 @@ def _get_karpenter_autoscaling_capacity(
 def _get_gke_autoscaling_capacity(
         context: str,
         nodes: List[Any]) -> List[models.KubernetesAutoscalingCapacity]:
-    """Read live bounds for every autoscaled GKE accelerator node pool."""
+    """Read live bounds for every autoscaled GKE node pool."""
     valid, project_id, location, cluster_name = (
         GKEAutoscaler._validate_context_name(  # pylint: disable=protected-access
             context))
@@ -4666,27 +4667,31 @@ def _get_gke_autoscaling_capacity(
     for node_pool in cluster.get('nodePools', []):
         if node_pool.get('autoscaling', {}).get('enabled') is not True:
             continue
-        accelerators = node_pool.get('config', {}).get('accelerators', [])
-        if len(accelerators) != 1:
+        config = node_pool.get('config', {})
+        accelerators = config.get('accelerators', [])
+        if len(accelerators) > 1:
             continue
-        accelerator = accelerators[0]
-        accelerator_type = accelerator.get('acceleratorType')
+        accelerator = accelerators[0] if accelerators else None
+        accelerator_type = (accelerator.get('acceleratorType')
+                            if accelerator is not None else None)
         try:
-            accelerators_per_node = int(accelerator.get('acceleratorCount', 0))
+            accelerators_per_node = (int(accelerator.get('acceleratorCount', 0))
+                                     if accelerator is not None else 0)
             min_nodes = _gke_total_node_bound(node_pool, 'min')
             max_nodes = _gke_total_node_bound(node_pool, 'max')
         except (TypeError, ValueError):
             logger.debug('Ignoring malformed GKE autoscaling bounds for %s',
                          node_pool.get('name', '<unnamed>'))
             continue
-        if (not accelerator_type or accelerators_per_node <= 0 or
+        if ((accelerator is not None and
+             (not accelerator_type or accelerators_per_node <= 0)) or
                 max_nodes < min_nodes):
             continue
         name = node_pool.get('name')
         if not isinstance(name, str) or not name:
             continue
         labels = {
-            **node_pool.get('config', {}).get('labels', {}),
+            **config.get('labels', {}),
             'cloud.google.com/gke-nodepool': name,
         }
         if not _autoscaling_pool_allowed_for_context(context, labels):
@@ -4696,11 +4701,13 @@ def _get_gke_autoscaling_capacity(
                 node_pool=name,
                 accelerator_type=(
                     GKELabelFormatter.get_accelerator_from_label_value(
-                        accelerator_type)),
+                        accelerator_type)
+                    if accelerator_type is not None else None),
                 accelerators_per_node=accelerators_per_node,
                 current_nodes=current_nodes[name],
                 min_nodes=min_nodes,
                 max_nodes=max_nodes,
+                instance_type=config.get('machineType'),
             ))
     return capacities
 
@@ -4745,9 +4752,9 @@ def get_kubernetes_node_info(
         custom_resource: Optional exact cluster-scoped custom resource to read
             with the node inventory. It must contain only ``group``,
             ``version``, ``plural``, and ``name``.
-        pod_label_keys: Optional Kubernetes label keys to project for pods with
-            accelerator requests. Pending-pod scheduling evidence is included;
-            other labels are not returned.
+        pod_label_keys: Optional Kubernetes label keys to project. Accelerator
+            pods and zero-accelerator pods carrying selected labels are
+            included; other labels are not returned.
 
     Returns:
         KubernetesNodesInfo: A model that contains the node info map and other
@@ -4928,6 +4935,8 @@ def get_kubernetes_node_info(
             exclude_keys=get_handled_taint_keys(),
             exclude_key_prefixes=_ROLE_TAINT_KEY_PREFIXES,
             tolerations=configured_tolerations)
+        node_pool = (node.metadata.labels or
+                     {}).get('cloud.google.com/gke-nodepool')
         # A node is "tainted" (un-schedulable from a taint perspective) only if
         # it has at least one taint not tolerated by the configured pod
         # tolerations. Without configured tolerations, every retained taint has
@@ -4948,6 +4957,7 @@ def get_kubernetes_node_info(
                 is_ready=node_is_ready,
                 is_cordoned=node.is_cordoned(),
                 taints=node_taints,
+                node_pool=node_pool,
             )
             continue
 
@@ -4980,6 +4990,7 @@ def get_kubernetes_node_info(
             is_ready=node_is_ready,
             is_cordoned=node.is_cordoned(),
             taints=node_taints,
+            node_pool=node_pool,
         )
     hint = ''
     if has_multi_host_tpu:

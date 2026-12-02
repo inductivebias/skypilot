@@ -110,13 +110,15 @@ class KubernetesNodeInfo:
     # taint is matched by an entry in the configured
     # `kubernetes.pod_config.spec.tolerations`).
     taints: Optional[List[Dict[str, Any]]] = None
+    # Provider node-pool name when exposed as a Kubernetes node label.
+    node_pool: Optional[str] = None
 
 
 @dataclasses.dataclass
 class KubernetesAutoscalingCapacity:
     """One autoscaled Kubernetes node pool's live capacity bounds."""
     node_pool: str
-    accelerator_type: str
+    accelerator_type: Optional[str]
     accelerators_per_node: int
     current_nodes: int
     min_nodes: int
@@ -128,6 +130,8 @@ class KubernetesAutoscalingCapacity:
     in_progress_nodes: Optional[int] = None
     # The provider's exact capacity condition, when available.
     capacity_condition: Optional[Dict[str, str]] = None
+    # Provider machine type for this node pool, when available.
+    instance_type: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -150,7 +154,7 @@ class KubernetesPodAllocation:
 
 @dataclasses.dataclass
 class KubernetesPodObservation:
-    """One accelerator pod's scheduling identity and condition evidence."""
+    """One selected pod's scheduling identity and condition evidence."""
     name: str
     namespace: str
     uid: str
@@ -181,8 +185,8 @@ class KubernetesNodesInfo:
     # Scheduled accelerator requests. None means they were not requested or
     # could not be observed; an empty list is an authoritative zero.
     pod_allocations: Optional[List[KubernetesPodAllocation]] = None
-    # Accelerator pods, including pods not assigned to a node yet. Conditions
-    # retain Kubernetes' exact reason, message, and transition time.
+    # Accelerator pods and labeled zero-accelerator pods, including pods not
+    # assigned to a node yet. Conditions retain Kubernetes' exact evidence.
     pod_observations: Optional[List[KubernetesPodObservation]] = None
 
     def to_dict(self) -> Dict[str, Any]:
@@ -215,8 +219,10 @@ class KubernetesNodesInfo:
             hint=data['hint'],
             custom_resource=data.get('custom_resource'),
             autoscaling_capacity=[
-                KubernetesAutoscalingCapacity(**capacity)
-                for capacity in data.get('autoscaling_capacity', [])
+                KubernetesAutoscalingCapacity(**{
+                    'accelerator_type': None,
+                    **capacity,
+                }) for capacity in data.get('autoscaling_capacity', [])
             ],
             pod_allocations=(None if data.get('pod_allocations') is None else [
                 KubernetesPodAllocation(**allocation)

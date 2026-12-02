@@ -10,7 +10,7 @@ from sky.skylet import constants
 # based on version info is needed.
 # For more details and code guidelines, refer to:
 # https://docs.skypilot.co/en/latest/developers/CONTRIBUTING.html#backward-compatibility-guidelines
-API_VERSION = 62  # Kubernetes provider demand in node snapshots
+API_VERSION = 63  # Kubernetes node-pool identity in node snapshots
 
 # The minimum peer API version that the code should still work with.
 # Notes (dev):
@@ -102,6 +102,10 @@ MIN_KUBERNETES_POD_OBSERVATIONS_API_VERSION = 61
 # Kubernetes autoscaling capacity can include provider queue counts and its
 # exact capacity condition. Added in API_VERSION 62.
 MIN_KUBERNETES_PROVIDER_DEMAND_API_VERSION = 62
+
+# Kubernetes node snapshots can include the provider node-pool name used to
+# separate mixed CPU and GPU pools in inventory views. Added in API_VERSION 63.
+MIN_KUBERNETES_NODE_POOL_API_VERSION = 63
 
 # Prefix for API request names.
 REQUEST_NAME_PREFIX = 'sky.'

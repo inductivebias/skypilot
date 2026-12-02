@@ -80,6 +80,7 @@ describe('getContextGPUData', () => {
               `one-gpu-${index}`,
               {
                 name: `one-gpu-${index}`,
+                node_pool: 'a100-1',
                 accelerator_type: 'A100',
                 total: { accelerator_count: 1 },
                 free: { accelerators_available: 0 },
@@ -89,6 +90,7 @@ describe('getContextGPUData', () => {
               `two-gpu-${index}`,
               {
                 name: `two-gpu-${index}`,
+                node_pool: 'a100-2',
                 accelerator_type: 'A100',
                 total: { accelerator_count: 2 },
                 free: { accelerators_available: 0 },
@@ -98,15 +100,27 @@ describe('getContextGPUData', () => {
               `four-gpu-${index}`,
               {
                 name: `four-gpu-${index}`,
+                node_pool: 'a100-4',
                 accelerator_type: 'A100',
                 total: { accelerator_count: 4 },
                 free: { accelerators_available: 1 },
               },
             ]),
+            [
+              'cpu-node',
+              {
+                name: 'cpu-node',
+                node_pool: 'cpu',
+                accelerator_type: null,
+                total: { accelerator_count: 0 },
+                free: { accelerators_available: 0 },
+              },
+            ],
           ]),
           autoscaling_capacity: [
             {
               node_pool: 'a100-1',
+              instance_type: 'a2-highgpu-1g',
               accelerator_type: 'A100',
               accelerators_per_node: 1,
               current_nodes: 1,
@@ -129,6 +143,15 @@ describe('getContextGPUData', () => {
               min_nodes: 1,
               max_nodes: 3,
             },
+            {
+              node_pool: 'cpu',
+              accelerator_type: null,
+              accelerators_per_node: 0,
+              current_nodes: 1,
+              min_nodes: 1,
+              max_nodes: 50,
+              instance_type: 'e2-standard-16',
+            },
           ],
         }),
       }),
@@ -141,13 +164,41 @@ describe('getContextGPUData', () => {
     });
     expect(result.perContextGPUs).toEqual([
       expect.objectContaining({
+        node_pool: 'a100-1',
         gpu_name: 'A100',
-        gpu_total: 21,
+        gpu_total: 1,
+        gpu_min: 0,
+        gpu_max: 10,
+      }),
+      expect.objectContaining({
+        node_pool: 'a100-2',
+        gpu_name: 'A100',
+        gpu_total: 8,
+        gpu_min: 0,
+        gpu_max: 20,
+      }),
+      expect.objectContaining({
+        node_pool: 'a100-4',
+        gpu_name: 'A100',
+        gpu_total: 12,
         gpu_free: 3,
         gpu_min: 4,
-        gpu_max: 42,
+        gpu_max: 12,
       }),
     ]);
+    expect(result.perNodeGPUs[0]).toEqual(
+      expect.objectContaining({
+        node_pool: 'a100-1',
+        instance_type: 'a2-highgpu-1g',
+      })
+    );
+    expect(result.perNodeGPUs).toContainEqual(
+      expect.objectContaining({
+        node_pool: 'cpu',
+        instance_type: 'e2-standard-16',
+        autoscaling: expect.objectContaining({ min_nodes: 1, max_nodes: 50 }),
+      })
+    );
   });
 
   it('summarizes pending pods and exact provider capacity evidence', () => {

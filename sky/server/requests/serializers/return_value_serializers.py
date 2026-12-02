@@ -92,6 +92,9 @@ def serialize_kubernetes_node_info(return_value: Dict[str, Any]) -> str:
                 # don't recognize them
                 node_info.pop('is_cordoned', None)
                 node_info.pop('taints', None)
+            if (remote_api_version <
+                    server_constants.MIN_KUBERNETES_NODE_POOL_API_VERSION):
+                node_info.pop('node_pool', None)
     return orjson.dumps(return_value).decode('utf-8')
 
 
