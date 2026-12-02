@@ -7,6 +7,7 @@ import os
 import pathlib
 import threading
 import time
+from typing import List, Optional
 from unittest import mock
 
 import fastapi
@@ -18,9 +19,44 @@ from sky.server import common as server_common
 from sky.server import constants as server_constants
 from sky.server import server
 from sky.server.requests import executor
+from sky.server.requests import payloads
+from sky.server.requests import requests as requests_lib
 from sky.skylet import constants
 from sky.utils import common_utils
 from sky.utils import config_utils
+
+
+# FL:START
+@pytest.mark.parametrize('fields', [None, ['status'], ['status', 'error']])
+def test_api_status_explicit_error_returns_text_without_exception_object(
+        fields: Optional[List[str]]) -> None:
+    request = requests_lib.Request(request_id='failed-launch',
+                                   name='sky.jobs.launch',
+                                   entrypoint=print,
+                                   request_body=payloads.RequestBody(),
+                                   status=requests_lib.RequestStatus.FAILED,
+                                   created_at=0,
+                                   user_id='synthetic-user')
+    request.set_error(ValueError('Kubernetes context is unreadable'))
+    # Exercise the real route and serializer; isolate only database reads.
+    with mock.patch.object(requests_lib, 'get_requests_async_with_prefix',
+                           new=mock.AsyncMock(return_value=[request])), \
+            mock.patch.object(requests_lib.global_user_state, 'get_user',
+                              return_value=None):
+        result = asyncio.run(
+            server.api_status(request_ids=['failed-launch'],
+                              all_status=False,
+                              limit=None,
+                              fields=fields,
+                              cluster_name=None))[0]
+    assert result.status == 'FAILED'
+    assert json.loads(result.error) == ({
+        'type': 'ValueError',
+        'message': 'Kubernetes context is unreadable'
+    } if fields and 'error' in fields else None)
+
+
+# FL:END
 
 
 @mock.patch('uvicorn.run')
@@ -804,9 +840,6 @@ def test_api_get_endpoint_serializes_request_payload(monkeypatch):
     returned Pydantic RequestPayload model into valid JSON.
     """
     from fastapi.testclient import TestClient
-
-    from sky.server.requests import payloads
-    from sky.server.requests import requests as requests_lib
 
     created_at = 1234567890.0
     request = requests_lib.Request(
