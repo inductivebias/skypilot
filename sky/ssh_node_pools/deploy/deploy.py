@@ -99,8 +99,14 @@ def _remove_kubeconfig_context(context_name: str, kubeconfig_path: str) -> None:
 
 
 # FL:START
-def _merge_kubeconfig_context(context_name: str, kubeconfig_path: str,
-                              incoming_path: str) -> None:
+def _merge_kubeconfig_context(context_name: str,
+                              kubeconfig_path: str,
+                              incoming_path: str,
+                              *,
+                              head_node: str,
+                              ssh_user: str,
+                              ssh_key: str,
+                              use_ssh_config: bool = False) -> None:
     """Publish a complete SSH context without exposing delete/merge intermediates."""
     # Readers do not take the SSH writer lock. Build next to the destination
     # (also preserving relative certificate paths), then replace it atomically.
@@ -113,6 +119,11 @@ def _merge_kubeconfig_context(context_name: str, kubeconfig_path: str,
         try:
             if os.path.exists(kubeconfig_path):
                 shutil.copyfile(kubeconfig_path, staging_path)
+            # Replacement selects its own default below. Clear it only on the
+            # private copy so a dangling old default cannot block attachment;
+            # teardown keeps its safeguards for the published configuration.
+            _run_kubectl_config(staging_path, ['unset', 'current-context'],
+                                'clear the staging default before replacement')
             _remove_kubeconfig_context_locked(context_name, staging_path)
             # Set KUBECONFIG only for this subprocess: changing os.environ
             # would point concurrent server readers at temporary credentials.
@@ -130,6 +141,15 @@ def _merge_kubeconfig_context(context_name: str, kubeconfig_path: str,
             _run_kubectl_config(
                 staging_path, ['use-context', context_name],
                 f'select context {context_name!r} before publication')
+            # Tunnel settings are part of the same publication. Configuring
+            # them afterward lets a concurrent writer overwrite them from an
+            # older snapshot, even when each merge uses an atomic rename.
+            tunnel_utils.setup_kubectl_ssh_tunnel(head_node,
+                                                  ssh_user,
+                                                  ssh_key,
+                                                  context_name,
+                                                  use_ssh_config=use_ssh_config,
+                                                  kubeconfig_path=staging_path)
             candidate = _read_kubeconfig_state(staging_path)
             if candidate.current_context != context_name or context_name not in candidate.contexts:
                 raise RuntimeError(
@@ -1012,19 +1032,14 @@ def deploy_single_cluster(cluster_name,
                                      f'{RESET_ALL}')
 
         # FL:START
-        _merge_kubeconfig_context(context_name, kubeconfig_path,
-                                  modified_config)
+        _merge_kubeconfig_context(context_name,
+                                  kubeconfig_path,
+                                  modified_config,
+                                  head_node=head_node,
+                                  ssh_user=ssh_user,
+                                  ssh_key=ssh_key,
+                                  use_ssh_config=head_use_ssh_config)
         # FL:END
-
-    # Always set up SSH tunnel since we assume only port 22 is accessible
-    # FL:START
-    tunnel_utils.setup_kubectl_ssh_tunnel(head_node,
-                                          ssh_user,
-                                          ssh_key,
-                                          context_name,
-                                          use_ssh_config=head_use_ssh_config,
-                                          kubeconfig_path=kubeconfig_path)
-    # FL:END
 
     logger.debug(f'kubectl configured with new context \'{context_name}\'.')
     success_message(f'SkyPilot runtime is up [{cluster_name}].')

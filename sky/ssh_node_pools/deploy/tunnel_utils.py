@@ -143,10 +143,15 @@ def setup_kubectl_ssh_tunnel(head_node: str,
 
     # Update kubeconfig to use localhost with the selected port
     # FL:START
-    deploy_utils.run_command(kubectl + [
+    # Attachment publishes this file only after both tunnel edits succeed.
+    # run_command reports a nonzero exit as None, rather than raising.
+    result = deploy_utils.run_command(kubectl + [
         'config', 'set-cluster', context_name,
         f'--server=https://127.0.0.1:{port}', '--insecure-skip-tls-verify=true'
     ])
+    if result is None:
+        raise RuntimeError(
+            f'Failed to configure tunnel endpoint for {context_name!r}.')
     # FL:END
 
     # Build the exec args list based on auth method
@@ -168,7 +173,7 @@ def setup_kubectl_ssh_tunnel(head_node: str,
 
     # FL:START
     if use_ssh_config:
-        deploy_utils.run_command(
+        result = deploy_utils.run_command(
             kubectl + ['config', 'set-credentials', context_name] + exec_args +
             [
                 '--exec-arg=--context', f'--exec-arg={context_name}',
@@ -177,7 +182,7 @@ def setup_kubectl_ssh_tunnel(head_node: str,
                 '--exec-arg=--host', f'--exec-arg={head_node}'
             ])
     else:
-        deploy_utils.run_command(
+        result = deploy_utils.run_command(
             kubectl + ['config', 'set-credentials', context_name] + exec_args +
             [
                 '--exec-arg=--context', f'--exec-arg={context_name}',
@@ -187,6 +192,9 @@ def setup_kubectl_ssh_tunnel(head_node: str,
                 f'--exec-arg={ssh_user}', '--exec-arg=--ssh-key',
                 f'--exec-arg={ssh_key}'
             ])
+    if result is None:
+        raise RuntimeError(
+            f'Failed to configure tunnel credentials for {context_name!r}.')
     # FL:END
 
     logger.info(f'{colorama.Fore.GREEN}✔ SSH tunnel configured through '
