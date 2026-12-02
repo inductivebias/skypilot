@@ -240,6 +240,98 @@ def test_get_allocated_resources_projects_scheduled_and_pending_pod_evidence():
     assert response.released
 
 
+def test_get_allocated_resources_projects_labeled_zero_gpu_pod_evidence():
+    response = _PodListResponse({
+        'items': [{
+            'metadata': {
+                'name': 'cpu-run-pod',
+                'namespace': 'default',
+                'uid': 'cpu-run-pod-uid',
+                'creationTimestamp': '2026-12-02T19:35:43Z',
+                'labels': {
+                    'scheduler/run-id': 'cpu-run',
+                    'scheduler/attempt': '1',
+                },
+            },
+            'status': {
+                'phase': 'Running',
+                'conditions': [{
+                    'type': 'PodScheduled',
+                    'status': 'True',
+                    'lastTransitionTime': '2026-12-02T19:35:44Z',
+                }],
+                'containerStatuses': [{
+                    'name': 'job',
+                    'ready': True,
+                    'restartCount': 0,
+                    'state': {
+                        'running': {
+                            'startedAt': '2026-12-02T19:35:45Z'
+                        }
+                    },
+                }],
+            },
+            'spec': {
+                'nodeName': 'cpu-node-1',
+                'containers': [{
+                    'resources': {
+                        'requests': {
+                            'cpu': '1',
+                            'memory': '10Gi',
+                        }
+                    }
+                }],
+            },
+        }]
+    })
+    core_api = mock.MagicMock()
+    core_api.list_pod_for_all_namespaces.return_value = response
+
+    with mock.patch('sky.provision.kubernetes.utils.kubernetes.core_api',
+                    return_value=core_api), \
+         mock.patch(
+             'sky.provision.kubernetes.utils.get_node_accelerator_count',
+             return_value=0):
+        allocated, _, pod_allocations, pod_observations = (
+            utils.get_allocated_resources_by_node_with_pod_labels(
+                context='test-context',
+                pod_label_keys=[
+                    'scheduler/run-id',
+                    'scheduler/attempt',
+                ]))
+
+    assert allocated == {}
+    assert pod_allocations == []
+    assert pod_observations == [
+        models.KubernetesPodObservation(
+            name='cpu-run-pod',
+            namespace='default',
+            uid='cpu-run-pod-uid',
+            phase='Running',
+            node_name='cpu-node-1',
+            labels={
+                'scheduler/run-id': 'cpu-run',
+                'scheduler/attempt': '1',
+            },
+            accelerators=0,
+            created_at='2026-12-02T19:35:43Z',
+            conditions=[{
+                'type': 'PodScheduled',
+                'status': 'True',
+                'last_transition_time': '2026-12-02T19:35:44Z',
+            }],
+            containers=[{
+                'name': 'job',
+                'ready': True,
+                'restart_count': 0,
+                'state': 'running',
+                'started_at': '2026-12-02T19:35:45Z',
+            }],
+        )
+    ]
+    assert response.released
+
+
 @pytest.mark.parametrize('selector', [
     {},
     {

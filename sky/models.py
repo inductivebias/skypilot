@@ -154,7 +154,7 @@ class KubernetesPodAllocation:
 
 @dataclasses.dataclass
 class KubernetesPodObservation:
-    """One accelerator pod's scheduling identity and condition evidence."""
+    """One selected pod's scheduling identity and condition evidence."""
     name: str
     namespace: str
     uid: str
@@ -185,8 +185,8 @@ class KubernetesNodesInfo:
     # Scheduled accelerator requests. None means they were not requested or
     # could not be observed; an empty list is an authoritative zero.
     pod_allocations: Optional[List[KubernetesPodAllocation]] = None
-    # Accelerator pods, including pods not assigned to a node yet. Conditions
-    # retain Kubernetes' exact reason, message, and transition time.
+    # Accelerator pods and labeled zero-accelerator pods, including pods not
+    # assigned to a node yet. Conditions retain Kubernetes' exact evidence.
     pod_observations: Optional[List[KubernetesPodObservation]] = None
 
     def to_dict(self) -> Dict[str, Any]:

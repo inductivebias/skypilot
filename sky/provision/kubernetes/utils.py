@@ -2182,8 +2182,8 @@ def _get_allocated_resources_by_node(
         - allocated_cpu_memory_by_node: Dict mapping node name to (allocated_cpu, allocated_memory_gb) tuple
         - pod_allocations: Scheduled accelerator requests with only the selected
           labels, or None when label projection was not requested.
-        - pod_observations: Accelerator pods, including unscheduled pods, with
-          selected labels and exact Kubernetes condition evidence.
+        - pod_observations: Accelerator pods and labeled zero-accelerator pods,
+          including unscheduled pods, with exact Kubernetes condition evidence.
     """
     if context is None:
         context = get_current_kube_config_context_name()
@@ -2241,7 +2241,8 @@ def _get_allocated_resources_by_node(
                 for key in pod_label_keys or []
                 if isinstance((value := pod.metadata.labels.get(key)), str)
             }
-            if pod_allocated_qty > 0 and pod_observations is not None:
+            if (pod_observations is not None and
+                (pod_allocated_qty > 0 or selected_labels)):
                 metadata = item_dict.get('metadata', {})
                 status = item_dict.get('status', {})
                 conditions = []
@@ -2374,7 +2375,7 @@ def get_allocated_resources_by_node_with_pod_labels(
 ) -> Tuple[Dict[str, int], Dict[str, Tuple[
         float, float]], List[models.KubernetesPodAllocation],
            List[models.KubernetesPodObservation]]:
-    """Get allocated resources plus selected labels for accelerator pods."""
+    """Get allocated resources plus selected evidence for labeled pods."""
     if (not pod_label_keys or len(pod_label_keys) > 16 or
             len(set(pod_label_keys)) != len(pod_label_keys) or
             any(not isinstance(key, str) or not key for key in pod_label_keys)):
@@ -4751,9 +4752,9 @@ def get_kubernetes_node_info(
         custom_resource: Optional exact cluster-scoped custom resource to read
             with the node inventory. It must contain only ``group``,
             ``version``, ``plural``, and ``name``.
-        pod_label_keys: Optional Kubernetes label keys to project for pods with
-            accelerator requests. Pending-pod scheduling evidence is included;
-            other labels are not returned.
+        pod_label_keys: Optional Kubernetes label keys to project. Accelerator
+            pods and zero-accelerator pods carrying selected labels are
+            included; other labels are not returned.
 
     Returns:
         KubernetesNodesInfo: A model that contains the node info map and other
