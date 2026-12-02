@@ -268,12 +268,16 @@ class Request:
             row.append(getattr(payload, k))
         return tuple(row)
 
-    def readable_encode(self) -> payloads.RequestPayload:
+    # FL:START
+    def readable_encode(self,
+                        *,
+                        include_error: bool = False) -> payloads.RequestPayload:
         """Serialize the SkyPilot API request for display purposes.
 
         This function should be called on the server side to serialize the
         request body into human readable format, e.g., the entrypoint should
-        be a string, and the pid, error, or return value are not needed.
+        be a string, and the pid and return value are not needed. Error text
+        is included only when explicitly requested with include_error.
 
         The returned value will then be displayed on the client side in request
         table.
@@ -286,6 +290,10 @@ class Request:
                           payloads.RequestBody), (self.name, self.request_body)
         user = global_user_state.get_user(self.user_id)
         user_name = user.name if user is not None else None
+        # Schedulers need the cause of a failed submission. Opt in to textual
+        # metadata only; never send the serialized exception object here.
+        error = ({key: self.error[key] for key in ('type', 'message')}
+                 if include_error and self.error is not None else None)
         return payloads.RequestPayload(
             request_id=self.request_id,
             name=self.name,
@@ -293,7 +301,7 @@ class Request:
             request_body=self.request_body.model_dump_json(),
             status=_status_value_for_client(self.status.value),
             return_value=orjson.dumps(None).decode('utf-8'),
-            error=orjson.dumps(None).decode('utf-8'),
+            error=orjson.dumps(error).decode('utf-8'),
             pid=None,
             created_at=self.created_at,
             schedule_type=self.schedule_type.value,
@@ -305,6 +313,8 @@ class Request:
             finished_at=self.finished_at,
             file_mounts_blob_id=self.file_mounts_blob_id,
         )
+
+    # FL:END
 
     def encode(self) -> payloads.RequestPayload:
         """Serialize the SkyPilot API request."""
