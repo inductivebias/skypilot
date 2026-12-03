@@ -1,17 +1,310 @@
 """Unit tests for sky/ssh_node_pools/deploy/deploy.py helpers."""
 # pylint: disable=missing-class-docstring,protected-access
 
+import concurrent.futures
 import json
+import os
+from pathlib import Path
 import shutil
 import subprocess
 import threading
+from typing import Any, List, Optional, Union
 
+import filelock
 import pytest
+import yaml
 
+from sky.adaptors import kubernetes
 from sky.ssh_node_pools.deploy import deploy
+from sky.ssh_node_pools.deploy import tunnel_utils
 
 _KUBECONFIG_PATH = '/tmp/kubeconfig'
 _KUBECTL_PATH = shutil.which('kubectl')
+
+
+# FL:START
+def _use_synthetic_tunnel(tmp_path: Path,
+                          monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tunnel files away from the real installation."""
+    monkeypatch.setattr(deploy.constants, 'NODE_POOLS_INFO_DIR', str(tmp_path))
+    monkeypatch.setattr(tunnel_utils, 'SCRIPT_DIR', str(tmp_path))
+    (tmp_path / 'tunnel').mkdir()
+    (tmp_path / 'tunnel/ssh-tunnel.sh').write_text('# synthetic exec plugin\n')
+
+
+def _write_test_kubeconfig(path: Path,
+                           contexts: List[str],
+                           current: str,
+                           token: str = 'synthetic') -> None:
+    """Write fake local credentials; these tests never contact Kubernetes."""
+    path.write_text(
+        yaml.safe_dump({
+            'apiVersion': 'v1',
+            'kind': 'Config',
+            'current-context': current,
+            'contexts': [{
+                'name': name,
+                'context': {
+                    'cluster': name,
+                    'user': name
+                }
+            } for name in contexts],
+            'clusters': [{
+                'name': name,
+                'cluster': {
+                    'server': 'https://127.0.0.1:1'
+                }
+            } for name in contexts],
+            'users': [{
+                'name': name,
+                'user': {
+                    'token': token
+                }
+            } for name in contexts],
+        }))
+
+
+@pytest.mark.skipif(_KUBECTL_PATH is None, reason='kubectl is not installed')
+@pytest.mark.parametrize('current',
+                         ['ssh-pool', 'reserved', None, 'deleted-pool'])
+def test_merge_context_keeps_published_config_readable(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        current: Optional[str]) -> None:
+    published, incoming = tmp_path / 'config', tmp_path / 'incoming'
+    if current is not None:
+        _write_test_kubeconfig(published, ['reserved', 'ssh-pool'], current)
+    _write_test_kubeconfig(incoming, ['ssh-pool'],
+                           'ssh-pool',
+                           token='replacement')
+    _use_synthetic_tunnel(tmp_path, monkeypatch)
+    monkeypatch.setenv('KUBECONFIG', str(published))
+    before = published.read_bytes() if published.exists() else None
+    if current == 'deleted-pool':
+        # Live teardown must still refuse this state, while replacement can
+        # repair the private candidate without changing unrelated contexts.
+        with pytest.raises(RuntimeError, match='unrelated invalid context'):
+            deploy._remove_kubeconfig_context('ssh-pool', str(published))
+        assert published.read_bytes() == before
+    real_run = subprocess.run
+    reads = []
+
+    def run(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        # Read before every external mutation, including the gap where the
+        # old attach path deleted its current context before merging it back.
+        assert os.environ['KUBECONFIG'] == str(published)
+        if published.exists():
+            assert published.read_bytes() == before
+            # A dangling default is repaired only at publication. Healthy
+            # readers must keep seeing the previous valid configuration.
+            if current != 'deleted-pool':
+                contexts, selected = kubernetes.list_kube_config_contexts()
+                reads.append(selected['name'])
+                assert {c['name'] for c in contexts} == {'reserved', 'ssh-pool'}
+                assert selected['name'] == current
+        return real_run(cmd, check=kwargs.pop('check', False), **kwargs)
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    deploy._merge_kubeconfig_context('ssh-pool',
+                                     str(published),
+                                     str(incoming),
+                                     head_node='192.0.2.1',
+                                     ssh_user='synthetic',
+                                     ssh_key='')
+    contexts, selected = kubernetes.list_kube_config_contexts()
+    assert selected['name'] == 'ssh-pool'
+    assert {c['name'] for c in contexts
+           } == ({'ssh-pool'} if current is None else {'reserved', 'ssh-pool'})
+    users = {
+        u['name']: u['user']['token']
+        for u in yaml.safe_load(published.read_text())['users']
+    }
+    assert users['ssh-pool'] == 'replacement'
+    if current is not None:
+        assert users['reserved'] == 'synthetic'
+        if current != 'deleted-pool':
+            assert reads
+    assert published.stat().st_mode & 0o777 == 0o600
+    assert not list(tmp_path.glob('.sky-kubeconfig-*'))
+
+
+@pytest.mark.skipif(_KUBECTL_PATH is None, reason='kubectl is not installed')
+@pytest.mark.parametrize('failure', ['merge', 'select', 'publish'])
+def test_merge_context_failure_preserves_previous_config(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    published, incoming = tmp_path / 'config', tmp_path / 'incoming'
+    _write_test_kubeconfig(published, ['reserved', 'ssh-pool'], 'ssh-pool')
+    _write_test_kubeconfig(incoming, ['ssh-pool'],
+                           'ssh-pool',
+                           token='replacement')
+    _use_synthetic_tunnel(tmp_path, monkeypatch)
+    before = published.read_bytes()
+    real_run = subprocess.run
+
+    def run(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        if (failure == 'merge' and
+                '--flatten' in cmd) or (failure == 'select' and cmd[-2:]
+                                        == ['use-context', 'ssh-pool']):
+            raise OSError('injected command failure')
+        return real_run(cmd, check=kwargs.pop('check', False), **kwargs)
+
+    def fail_replace(source: str, destination: str) -> None:
+        raise OSError('injected publication failure')
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    if failure == 'publish':
+        monkeypatch.setattr(os, 'replace', fail_replace)
+    with pytest.raises(OSError, match='injected'):
+        deploy._merge_kubeconfig_context('ssh-pool',
+                                         str(published),
+                                         str(incoming),
+                                         head_node='192.0.2.1',
+                                         ssh_user='synthetic',
+                                         ssh_key='')
+    assert published.read_bytes() == before
+    assert not list(tmp_path.glob('.sky-kubeconfig-*'))
+
+
+@pytest.mark.skipif(_KUBECTL_PATH is None, reason='kubectl is not installed')
+@pytest.mark.parametrize('use_ssh_config', [False, True])
+@pytest.mark.parametrize('failure', [None, 'set-cluster', 'set-credentials'])
+def test_deploy_single_cluster_tunnel_uses_destination_not_inherited_config(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_ssh_config: bool,
+        failure: Optional[str]) -> None:
+    published, inherited = tmp_path / 'config', tmp_path / 'inherited'
+    _write_test_kubeconfig(published, ['reserved'], 'reserved')
+    _write_test_kubeconfig(inherited, ['unrelated'], 'unrelated')
+    original_inherited = inherited.read_bytes()
+    # Reserve a port in the destination so discovery must read that file too.
+    config = yaml.safe_load(published.read_text())
+    config['clusters'][0]['cluster']['server'] = 'https://127.0.0.1:6443'
+    published.write_text(yaml.safe_dump(config))
+    before = published.read_bytes()
+    monkeypatch.setenv('KUBECONFIG', str(inherited))
+    _use_synthetic_tunnel(tmp_path, monkeypatch)
+    real_run = subprocess.run
+    failed_commands = []
+
+    def run(cmd: Union[str, List[str]],
+            **kwargs: Any) -> subprocess.CompletedProcess:
+        # Keep the full attachment/tunnel code and real kubectl. No SSH,
+        # network, host port inventory or nested Sky process runs in this test.
+        if isinstance(cmd, str):
+            assert cmd.startswith('ssh ')
+        elif cmd[0] == 'scp':
+            _write_test_kubeconfig(Path(cmd[-1]), ['default'], 'default')
+        elif cmd[0] not in ('ssh', 'sky', 'netstat'):
+            # Every local configuration edit, including tunnel setup, must
+            # finish on staging before readers see the new configuration.
+            assert published.read_bytes() == before
+            if failure is not None and failure in cmd:
+                failed_commands.append(failure)
+                return subprocess.CompletedProcess(cmd,
+                                                   1,
+                                                   stdout='',
+                                                   stderr='injected failure')
+            return real_run(cmd, check=kwargs.pop('check', False), **kwargs)
+        return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+    monkeypatch.setattr(subprocess, 'run', run)
+
+    def attach() -> List[str]:
+        return deploy.deploy_single_cluster(cluster_name='pool',
+                                            head_node='192.0.2.1',
+                                            worker_nodes=[],
+                                            ssh_user='synthetic',
+                                            ssh_key='',
+                                            context_name='ssh-pool',
+                                            password=None,
+                                            head_use_ssh_config=use_ssh_config,
+                                            worker_use_ssh_config=[],
+                                            kubeconfig_path=str(published),
+                                            cleanup=False)
+
+    if failure is not None:
+        with pytest.raises(RuntimeError, match='Failed to configure tunnel'):
+            attach()
+        assert failed_commands == [failure]
+        assert published.read_bytes() == before
+        assert inherited.read_bytes() == original_inherited
+        assert not list(tmp_path.glob('.sky-kubeconfig-*'))
+        return
+
+    failed_nodes = attach()
+    assert not failed_nodes
+    config = yaml.safe_load(published.read_text())
+    clusters = {c['name']: c['cluster'] for c in config['clusters']}
+    users = {u['name']: u['user'] for u in config['users']}
+    assert clusters['ssh-pool']['server'] == 'https://127.0.0.1:6444'
+    assert users['ssh-pool']['exec']['command'].endswith('/ssh-tunnel.sh')
+    assert users['reserved']['token'] == 'synthetic'
+    assert inherited.read_bytes() == original_inherited
+
+
+@pytest.mark.skipif(_KUBECTL_PATH is None, reason='kubectl is not installed')
+def test_merge_context_concurrent_attachments_preserve_both_tunnels(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hold a writer at tunnel setup while another attachment starts."""
+    published = tmp_path / 'config'
+    _write_test_kubeconfig(published, ['reserved'], 'reserved')
+    before = published.read_bytes()
+    for name in ('ssh-a', 'ssh-b'):
+        _write_test_kubeconfig(tmp_path / name, [name], name)
+    _use_synthetic_tunnel(tmp_path, monkeypatch)
+    configured, resume, second_started = (threading.Event() for _ in range(3))
+    real_run = subprocess.run
+
+    def run(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        if cmd[0] == 'netstat':
+            return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+        result = real_run(cmd, check=kwargs.pop('check', False), **kwargs)
+        if 'set-credentials' in cmd and 'ssh-a' in cmd:
+            configured.set()
+            assert resume.wait(timeout=10)
+        return result
+
+    def attach(name: str) -> None:
+        if name == 'ssh-b':
+            second_started.set()
+        deploy._merge_kubeconfig_context(name,
+                                         str(published),
+                                         str(tmp_path / name),
+                                         head_node='192.0.2.1',
+                                         ssh_user='synthetic',
+                                         ssh_key='')
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(attach, 'ssh-a')
+        try:
+            assert configured.wait(timeout=10)
+            # The actual filesystem lock must still cover the tunnel edits,
+            # preventing B from copying A's unfinished configuration.
+            with pytest.raises(filelock.Timeout):
+                with filelock.FileLock(
+                        deploy._kubeconfig_lock_path(
+                            str(published))).acquire(timeout=0):
+                    pass
+            second = workers.submit(attach, 'ssh-b')
+            assert second_started.wait(timeout=10)
+            assert published.read_bytes() == before
+        finally:
+            resume.set()
+        first.result(timeout=10)
+        second.result(timeout=10)
+
+    config = yaml.safe_load(published.read_text())
+    clusters = {c['name']: c['cluster'] for c in config['clusters']}
+    users = {u['name']: u['user'] for u in config['users']}
+    assert {clusters[name]['server'] for name in ('ssh-a', 'ssh-b')
+           } == {'https://127.0.0.1:6443', 'https://127.0.0.1:6444'}
+    for name in ('ssh-a', 'ssh-b'):
+        assert name in users[name]['exec']['args']
+        assert users[name]['exec']['command'].endswith('/ssh-tunnel.sh')
+    assert users['reserved']['token'] == 'synthetic'
+    assert not list(tmp_path.glob('.sky-kubeconfig-*'))
+
+
+# FL:END
 
 
 class _FakeKubeconfig:

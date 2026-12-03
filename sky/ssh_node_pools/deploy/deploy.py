@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import tempfile
 import textwrap
 from typing import Any, Dict, List, Optional
@@ -95,6 +96,71 @@ def _read_kubeconfig_state(kubeconfig_path: str) -> _KubeconfigState:
 def _remove_kubeconfig_context(context_name: str, kubeconfig_path: str) -> None:
     with filelock.FileLock(_kubeconfig_lock_path(kubeconfig_path)):
         _remove_kubeconfig_context_locked(context_name, kubeconfig_path)
+
+
+# FL:START
+def _merge_kubeconfig_context(context_name: str,
+                              kubeconfig_path: str,
+                              incoming_path: str,
+                              *,
+                              head_node: str,
+                              ssh_user: str,
+                              ssh_key: str,
+                              use_ssh_config: bool = False) -> None:
+    """Publish a complete SSH context without exposing delete/merge intermediates."""
+    # Readers do not take the SSH writer lock. Build next to the destination
+    # (also preserving relative certificate paths), then replace it atomically.
+    kubeconfig_path = os.path.abspath(os.path.expanduser(kubeconfig_path))
+    with filelock.FileLock(_kubeconfig_lock_path(kubeconfig_path)):
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(kubeconfig_path),
+                                         prefix='.sky-kubeconfig-',
+                                         delete=False) as staging_file:
+            staging_path = staging_file.name
+        try:
+            if os.path.exists(kubeconfig_path):
+                shutil.copyfile(kubeconfig_path, staging_path)
+            # Replacement selects its own default below. Clear it only on the
+            # private copy so a dangling old default cannot block attachment;
+            # teardown keeps its safeguards for the published configuration.
+            _run_kubectl_config(staging_path, ['unset', 'current-context'],
+                                'clear the staging default before replacement')
+            _remove_kubeconfig_context_locked(context_name, staging_path)
+            # Set KUBECONFIG only for this subprocess: changing os.environ
+            # would point concurrent server readers at temporary credentials.
+            merged = subprocess.run(
+                ['kubectl', 'config', 'view', '--raw', '--flatten'],
+                env={
+                    **os.environ, 'KUBECONFIG': f'{staging_path}{os.pathsep}{incoming_path}'
+                },
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            with open(staging_path, 'w', encoding='utf-8') as stream:
+                stream.write(merged.stdout)
+            _run_kubectl_config(
+                staging_path, ['use-context', context_name],
+                f'select context {context_name!r} before publication')
+            # Tunnel settings are part of the same publication. Configuring
+            # them afterward lets a concurrent writer overwrite them from an
+            # older snapshot, even when each merge uses an atomic rename.
+            tunnel_utils.setup_kubectl_ssh_tunnel(head_node,
+                                                  ssh_user,
+                                                  ssh_key,
+                                                  context_name,
+                                                  use_ssh_config=use_ssh_config,
+                                                  kubeconfig_path=staging_path)
+            candidate = _read_kubeconfig_state(staging_path)
+            if candidate.current_context != context_name or context_name not in candidate.contexts:
+                raise RuntimeError(
+                    'Merged kubeconfig does not contain the selected context.')
+            os.replace(staging_path, kubeconfig_path)
+        finally:
+            if os.path.exists(staging_path):
+                os.unlink(staging_path)
+
+
+# FL:END
 
 
 def _remove_kubeconfig_context_locked(context_name: str,
@@ -965,54 +1031,15 @@ def deploy_single_cluster(cluster_name,
                                      f'Error processing key data: {e}'
                                      f'{RESET_ALL}')
 
-        with filelock.FileLock(_kubeconfig_lock_path(kubeconfig_path)):
-            # Create empty kubeconfig if it doesn't exist.
-            if not os.path.isfile(kubeconfig_path):
-                open(kubeconfig_path, 'a', encoding='utf-8').close()
-
-            # First check if context name exists and delete it if it does
-            # TODO(romilb): Should we throw an error here instead?
-            deploy_utils.run_command([
-                'kubectl', '--kubeconfig', kubeconfig_path, 'config',
-                'delete-context', context_name
-            ],
-                                     shell=False,
-                                     silent=True)
-            deploy_utils.run_command([
-                'kubectl', '--kubeconfig', kubeconfig_path, 'config',
-                'delete-cluster', context_name
-            ],
-                                     shell=False,
-                                     silent=True)
-            deploy_utils.run_command([
-                'kubectl', '--kubeconfig', kubeconfig_path, 'config',
-                'delete-user', context_name
-            ],
-                                     shell=False,
-                                     silent=True)
-
-            # Merge the configurations using kubectl
-            merged_config = os.path.join(temp_dir, 'merged_config')
-            os.environ['KUBECONFIG'] = f'{kubeconfig_path}:{modified_config}'
-            with open(merged_config, 'w', encoding='utf-8') as merged_file:
-                kubectl_cmd = ['kubectl', 'config', 'view', '--flatten']
-                result = deploy_utils.run_command(kubectl_cmd, shell=False)
-                if result:
-                    merged_file.write(result)
-
-            # Replace the kubeconfig with the merged config
-            shutil.move(merged_config, kubeconfig_path)
-
-            # Set the new context as the current context
-            _run_kubectl_config(kubeconfig_path, ['use-context', context_name],
-                                f'switch current context to {context_name!r}')
-
-    # Always set up SSH tunnel since we assume only port 22 is accessible
-    tunnel_utils.setup_kubectl_ssh_tunnel(head_node,
-                                          ssh_user,
-                                          ssh_key,
-                                          context_name,
-                                          use_ssh_config=head_use_ssh_config)
+        # FL:START
+        _merge_kubeconfig_context(context_name,
+                                  kubeconfig_path,
+                                  modified_config,
+                                  head_node=head_node,
+                                  ssh_user=ssh_user,
+                                  ssh_key=ssh_key,
+                                  use_ssh_config=head_use_ssh_config)
+        # FL:END
 
     logger.debug(f'kubectl configured with new context \'{context_name}\'.')
     success_message(f'SkyPilot runtime is up [{cluster_name}].')

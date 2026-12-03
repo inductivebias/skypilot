@@ -4,7 +4,7 @@ import random
 import re
 import subprocess
 import sys
-from typing import Set
+from typing import Optional, Set
 
 import colorama
 
@@ -18,7 +18,10 @@ logger = sky_logging.init_logger(__name__)
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-def _get_used_localhost_ports() -> Set[int]:
+# FL:START
+def _get_used_localhost_ports(
+        kubeconfig_path: Optional[str] = None) -> Set[int]:
+    # FL:END
     """Get SSH port forwardings already in use on localhost"""
     used_ports = set()
 
@@ -52,13 +55,19 @@ def _get_used_localhost_ports() -> Set[int]:
 
     # Also check ports from existing kubeconfig entries
     try:
-        result = subprocess.run([
-            'kubectl', 'config', 'view', '-o',
-            'jsonpath=\'{.clusters[*].cluster.server}\''
+        # FL:START
+        # Port discovery and tunnel writes must use the attachment's file,
+        # even when the caller inherited a different KUBECONFIG.
+        kubectl = ['kubectl']
+        if kubeconfig_path is not None:
+            kubectl += ['--kubeconfig', kubeconfig_path]
+        result = subprocess.run(kubectl + [
+            'config', 'view', '-o', 'jsonpath=\'{.clusters[*].cluster.server}\''
         ],
                                 capture_output=True,
                                 text=True,
                                 check=False)
+        # FL:END
 
         if result.returncode == 0:
             # Look for localhost URLs with ports
@@ -75,9 +84,14 @@ def _get_used_localhost_ports() -> Set[int]:
     return used_ports
 
 
-def get_available_port(start: int = 6443, end: int = 6499) -> int:
+# FL:START
+def get_available_port(start: int = 6443,
+                       end: int = 6499,
+                       *,
+                       kubeconfig_path: Optional[str] = None) -> int:
     """Get an available port in the given range not used by other tunnels"""
-    used_ports = _get_used_localhost_ports()
+    used_ports = _get_used_localhost_ports(kubeconfig_path)
+    # FL:END
 
     # Try to use port 6443 first if available for the first cluster
     if start == 6443 and start not in used_ports:
@@ -96,17 +110,24 @@ def get_available_port(start: int = 6443, end: int = 6499) -> int:
     return available_ports[0]
 
 
-def setup_kubectl_ssh_tunnel(head_node,
-                             ssh_user,
-                             ssh_key,
-                             context_name,
-                             use_ssh_config=False):
+# FL:START
+def setup_kubectl_ssh_tunnel(head_node: str,
+                             ssh_user: str,
+                             ssh_key: str,
+                             context_name: str,
+                             use_ssh_config: bool = False,
+                             *,
+                             kubeconfig_path: Optional[str] = None) -> int:
     """Set up kubeconfig exec credential plugin for SSH tunnel"""
     logger.info(f'{colorama.Fore.YELLOW}➜ Setting up SSH tunnel for '
                 f'Kubernetes API access...{colorama.Style.RESET_ALL}')
 
     # Get an available port for this cluster
-    port = get_available_port()
+    port = get_available_port(kubeconfig_path=kubeconfig_path)
+    kubectl = ['kubectl']
+    if kubeconfig_path is not None:
+        kubectl += ['--kubeconfig', kubeconfig_path]
+    # FL:END
 
     # Paths to scripts
     tunnel_script = os.path.join(SCRIPT_DIR, 'tunnel', 'ssh-tunnel.sh')
@@ -121,10 +142,17 @@ def setup_kubectl_ssh_tunnel(head_node,
                                    f'{context_name}-key.pem')
 
     # Update kubeconfig to use localhost with the selected port
-    deploy_utils.run_command([
-        'kubectl', 'config', 'set-cluster', context_name,
+    # FL:START
+    # Attachment publishes this file only after both tunnel edits succeed.
+    # run_command reports a nonzero exit as None, rather than raising.
+    result = deploy_utils.run_command(kubectl + [
+        'config', 'set-cluster', context_name,
         f'--server=https://127.0.0.1:{port}', '--insecure-skip-tls-verify=true'
     ])
+    if result is None:
+        raise RuntimeError(
+            f'Failed to configure tunnel endpoint for {context_name!r}.')
+    # FL:END
 
     # Build the exec args list based on auth method
     exec_args = [
@@ -143,9 +171,10 @@ def setup_kubectl_ssh_tunnel(head_node,
                     'and will be used for authentication'
                     f'{colorama.Style.RESET_ALL}')
 
+    # FL:START
     if use_ssh_config:
-        deploy_utils.run_command(
-            ['kubectl', 'config', 'set-credentials', context_name] + exec_args +
+        result = deploy_utils.run_command(
+            kubectl + ['config', 'set-credentials', context_name] + exec_args +
             [
                 '--exec-arg=--context', f'--exec-arg={context_name}',
                 '--exec-arg=--port', f'--exec-arg={port}', '--exec-arg=--ttl',
@@ -153,8 +182,8 @@ def setup_kubectl_ssh_tunnel(head_node,
                 '--exec-arg=--host', f'--exec-arg={head_node}'
             ])
     else:
-        deploy_utils.run_command(
-            ['kubectl', 'config', 'set-credentials', context_name] + exec_args +
+        result = deploy_utils.run_command(
+            kubectl + ['config', 'set-credentials', context_name] + exec_args +
             [
                 '--exec-arg=--context', f'--exec-arg={context_name}',
                 '--exec-arg=--port', f'--exec-arg={port}', '--exec-arg=--ttl',
@@ -163,6 +192,10 @@ def setup_kubectl_ssh_tunnel(head_node,
                 f'--exec-arg={ssh_user}', '--exec-arg=--ssh-key',
                 f'--exec-arg={ssh_key}'
             ])
+    if result is None:
+        raise RuntimeError(
+            f'Failed to configure tunnel credentials for {context_name!r}.')
+    # FL:END
 
     logger.info(f'{colorama.Fore.GREEN}✔ SSH tunnel configured through '
                 'kubectl credential plugin on port '

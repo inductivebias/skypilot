@@ -7,6 +7,7 @@ import copy
 import io
 import json
 import os
+from pathlib import Path
 import re
 import tempfile
 from typing import Optional
@@ -614,8 +615,66 @@ def test_get_kubernetes_node_info():
             'accelerator_count'] == 0
 
 
-def test_get_all_kube_context_names():
+# FL:START
+@pytest.mark.parametrize(
+    'current',
+    ['reserved', 'removed-pool', None, 'empty', 'absent', 'blank', 'comment'])
+@pytest.mark.parametrize('incluster', [False, True])
+def test_context_discovery_distinguishes_invalid_default_from_no_contexts(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current: Optional[str],
+        incluster: bool) -> None:
+    """Read synthetic credentials with the real Kubernetes reader."""
+    path = tmp_path / 'config'
+    config = {
+        'apiVersion': 'v1',
+        'kind': 'Config',
+        'contexts': [{
+            'name': 'reserved',
+            'context': {
+                'cluster': 'fake',
+                'user': 'fake'
+            }
+        }],
+        'clusters': [{
+            'name': 'fake',
+            'cluster': {
+                'server': 'https://127.0.0.1:1'
+            }
+        }],
+        'users': [{
+            'name': 'fake',
+            'user': {}
+        }],
+    }
+    if current is not None:
+        config['current-context'] = current
+    if current == 'empty':
+        config = {'apiVersion': 'v1', 'kind': 'Config', 'contexts': []}
+    if current != 'absent':
+        path.write_text(json.dumps(config))
+    if current in ('blank', 'comment'):
+        path.write_text('' if current == 'blank' else '# intentionally empty\n')
+    monkeypatch.setenv('KUBECONFIG', str(path))
+    with patch('sky.provision.kubernetes.utils.is_incluster_config_available',
+               return_value=incluster):
+        if current in ('removed-pool', None):
+            with pytest.raises(ValueError,
+                               match='Failed to read Kubernetes contexts'):
+                utils.get_all_kube_context_names()
+        else:
+            expected = ['reserved'] if current == 'reserved' else []
+            if incluster:
+                expected.append(utils.kubernetes.in_cluster_context_name())
+            assert utils.get_all_kube_context_names() == expected
+
+
+# FL:END
+
+
+def test_get_all_kube_context_names(tmp_path: Path,
+                                    monkeypatch: pytest.MonkeyPatch) -> None:
     """Tests get_all_kube_context_names function with KUBECONFIG env var."""
+    monkeypatch.setenv('KUBECONFIG', str(tmp_path / 'absent'))
     mock_contexts = [{
         'name': 'context1'
     }, {
