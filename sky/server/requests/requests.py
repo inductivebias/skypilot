@@ -167,8 +167,13 @@ REQUEST_COLUMNS = [
 class ScheduleType(enum.Enum):
     """The schedule type for the requests."""
     LONG = 'long'
+    LONG_CPU = 'long_cpu'
     # Queue for requests that should be executed quickly for a quick response.
     SHORT = 'short'
+
+    @property
+    def is_long(self) -> bool:
+        return self in (ScheduleType.LONG, ScheduleType.LONG_CPU)
 
 
 @dataclasses.dataclass

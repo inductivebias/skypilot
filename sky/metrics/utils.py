@@ -156,6 +156,12 @@ SKY_APISERVER_WEBSOCKET_SSH_LATENCY_SECONDS = prom.Histogram(
     buckets=_LATENCY_BUCKETS,
 )
 
+SKY_APISERVER_CPU_EXECUTORS = prom.Gauge(
+    'sky_apiserver_cpu_executors',
+    'Available executors for protected CPU launches',
+    multiprocess_mode='livemostrecent',
+)
+
 SKY_APISERVER_LONG_EXECUTORS = prom.Gauge(
     'sky_apiserver_long_executors',
     'Total number of long-running request executors in the API server',

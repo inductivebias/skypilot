@@ -1,5 +1,6 @@
 """Tests for Kubernetes provision."""
 
+import datetime
 import re
 from unittest import mock
 
@@ -3533,3 +3534,46 @@ class TestCreatePodFinalizerHandling:
         # Must not have touched the live pod.
         core_api_mock.patch_namespaced_pod.assert_not_called()
         core_api_mock.delete_namespaced_pod.assert_not_called()
+
+
+def test_cpu_worker_pauses_a_gke_pod_until_the_same_pod_is_bound(monkeypatch):
+    from sky import exceptions
+    from sky.provision import constants
+    from sky.server.requests import continue_condition
+
+    created = datetime.datetime.now(datetime.timezone.utc)
+    pod = mock.Mock()
+    pod.metadata.name = 'cpu-head'
+    pod.metadata.uid = 'cpu-uid'
+    pod.metadata.creation_timestamp = created
+    pod.metadata.deletion_timestamp = None
+    pod.metadata.labels = {constants.TAG_SKYPILOT_CLUSTER_NAME: 'cpu-cluster'}
+    pod.status.phase = 'Pending'
+    pod.status.conditions = []
+    pod.spec.node_name = None
+    core = mock.Mock()
+    core.list_namespaced_pod.return_value.items = [pod]
+    core.read_namespaced_pod.return_value = pod
+    monkeypatch.setattr(instance.kubernetes, 'core_api', lambda _: core)
+    monkeypatch.setattr(instance.skypilot_config, 'get_effective_region_config',
+                        lambda **_: 'gke')
+    token = continue_condition.CPU_LAUNCH_WORKER.set(True)
+    try:
+        with pytest.raises(exceptions.ExecutionPausedError) as error:
+            instance._wait_for_pods_to_schedule('jobs', 'gke-dev', [pod], 60,
+                                                'cpu-cluster', created)
+    finally:
+        continue_condition.CPU_LAUNCH_WORKER.reset(token)
+
+    waiter = error.value.continue_condition
+    assert waiter.uid == 'cpu-uid'
+    assert waiter.deadline == created.timestamp() + 900
+    assert not waiter.wait(is_cancelled=lambda: True, fallback_wait_seconds=5)
+    core.read_namespaced_pod.assert_not_called()
+
+    pod.spec.node_name = 'scaled-node'
+    assert waiter.wait(is_cancelled=lambda: False, fallback_wait_seconds=5)
+    pod.metadata.uid = 'different-pod'
+    with pytest.raises(continue_condition.ContinueConditionFailed,
+                       match='changed'):
+        waiter.wait(is_cancelled=lambda: False, fallback_wait_seconds=5)

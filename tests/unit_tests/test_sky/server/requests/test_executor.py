@@ -869,6 +869,49 @@ def test_pause_base_condition_dropped_if_cancelled_during_wait(
     assert pause_harness.queue_items == []
 
 
+@pytest.mark.parametrize('cancelled', [False, True])
+def test_cpu_wait_failure_preserves_cancellation(pause_harness, cancelled):
+
+    class MissingPod(continue_condition_lib.ContinueCondition):
+
+        def wait(self, *, is_cancelled, fallback_wait_seconds):
+            if cancelled:
+                with requests_lib.update_request(
+                        pause_harness.request_id) as request:
+                    request.status = requests_lib.RequestStatus.CANCELLED
+            raise continue_condition_lib.ContinueConditionFailed(
+                'pod disappeared')
+
+    pause_harness.run(MissingPod())
+
+    record = requests_lib.get_request(pause_harness.request_id,
+                                      fields=['status'])
+    expected = (requests_lib.RequestStatus.CANCELLED
+                if cancelled else requests_lib.RequestStatus.FAILED)
+    assert record.status == expected
+    assert not pause_harness.queue_items
+
+
+def test_cpu_worker_stops_taking_requests_at_the_monitor_bound(monkeypatch):
+    monkeypatch.setattr(time, 'sleep', lambda _: None)
+    worker = executor.RequestWorker(requests_lib.ScheduleType.LONG_CPU,
+                                    server_config.WorkerConfig(1, 0, 0))
+    queue = mock.Mock()
+    queue.get.return_value = None
+    monitors = worker._cpu_monitors
+    assert monitors is not None
+    for _ in range(executor._CPU_LAUNCH_MONITOR_LIMIT):
+        assert monitors.acquire(blocking=False)
+
+    worker.process_request(mock.Mock(), queue)
+    queue.get.assert_not_called()
+
+    monitors.release()
+    worker.process_request(mock.Mock(), queue)
+    queue.get.assert_called_once()
+    assert monitors.acquire(blocking=False)
+
+
 def test_pause_marks_executor_free_before_wait(pause_harness, monkeypatch):
     """The freed worker process is accounted for before the pause wait runs.
 

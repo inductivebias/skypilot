@@ -7,8 +7,16 @@ thread, so the worker is freed meanwhile. Subclass to own the polling/backoff/
 fallback policy; instances are pickled onto the exception, so keep state
 picklable and define subclasses in a module importable by the scheduler.
 """
+import contextvars
 import time
 from typing import Callable
+
+# Set by the executor process initializer, never by a request environment.
+CPU_LAUNCH_WORKER = contextvars.ContextVar('cpu_launch_worker', default=False)
+
+
+class ContinueConditionFailed(RuntimeError):
+    """The resource this request was waiting for can no longer be resumed."""
 
 
 class ContinueCondition:

@@ -48,6 +48,7 @@ from sky.server import daemons
 from sky.server import metrics as metrics_lib
 from sky.server import plugins
 from sky.server import versions
+from sky.server.requests import continue_condition
 from sky.server.requests import payloads
 from sky.server.requests import preconditions
 from sky.server.requests import process
@@ -117,6 +118,9 @@ def get_request_thread_executor() -> threads.OnDemandThreadExecutor:
         return _REQUEST_THREAD_EXECUTOR
 
 
+_CPU_LAUNCH_MONITOR_LIMIT = 64
+
+
 class RequestQueue:
     """The queue for the requests.
 
@@ -164,6 +168,8 @@ _queue_factory: Optional[queue_base.QueueBackendFactory] = None
 
 def executor_initializer(proc_group: str,
                          clean_env: Optional[Dict[str, str]] = None):
+    continue_condition.CPU_LAUNCH_WORKER.set(
+        proc_group == api_requests.ScheduleType.LONG_CPU.value)
     setproctitle.setproctitle(f'SkyPilot:executor:{proc_group}:'
                               f'{multiprocessing.current_process().pid}')
     # Load plugins for executor process.
@@ -220,6 +226,10 @@ class RequestWorker:
             config.num_db_connections_per_worker)
         self._thread: Optional[threading.Thread] = None
         self._cancel_event = threading.Event()
+        # Bound the number of active/parked CPU requests monitoring Pods.
+        self._cpu_monitors = (
+            threading.BoundedSemaphore(_CPU_LAUNCH_MONITOR_LIMIT)
+            if schedule_type == api_requests.ScheduleType.LONG_CPU else None)
 
     def __str__(self) -> str:
         return f'Worker(schedule_type={self.schedule_type.value})'
@@ -239,6 +249,11 @@ class RequestWorker:
 
     def process_request(self, executor: process.BurstableExecutor,
                         queue: RequestQueue) -> None:
+        permit = self._cpu_monitors
+        if permit is not None and not permit.acquire(blocking=False):
+            time.sleep(0.1)
+            return
+        monitor_started = False
         try:
             request_element = queue.get()
             if request_element is None:
@@ -264,12 +279,15 @@ class RequestWorker:
             if metrics_utils.METRICS_ENABLED:
                 if self.schedule_type == api_requests.ScheduleType.LONG:
                     metrics_utils.SKY_APISERVER_LONG_EXECUTORS.dec()
+                elif self.schedule_type == api_requests.ScheduleType.LONG_CPU:
+                    metrics_utils.SKY_APISERVER_CPU_EXECUTORS.dec()
                 elif self.schedule_type == api_requests.ScheduleType.SHORT:
                     metrics_utils.SKY_APISERVER_SHORT_EXECUTORS.dec()
             # Monitor the result of the request execution.
-            threading.Thread(target=self.handle_task_result,
+            threading.Thread(target=self._monitor_task_result,
                              args=(fut, request_element),
                              daemon=True).start()
+            monitor_started = True
 
             logger.info(f'[{self}] Submitted request: {request_id}')
         except (Exception, SystemExit) as e:  # pylint: disable=broad-except
@@ -278,6 +296,18 @@ class RequestWorker:
                 f'[{self}] Error processing request: '
                 f'{request_id if "request_id" in locals() else ""} '
                 f'{common_utils.format_exception(e, use_bracket=True)}')
+
+        finally:
+            if permit is not None and not monitor_started:
+                permit.release()
+
+    def _monitor_task_result(self, fut: concurrent.futures.Future,
+                             request_element: Tuple[str, bool, bool]) -> None:
+        try:
+            self.handle_task_result(fut, request_element)
+        finally:
+            if self._cpu_monitors is not None:
+                self._cpu_monitors.release()
 
     def _mark_executor_free(self) -> None:
         """Increment the free-executor gauge for this worker's schedule type.
@@ -290,6 +320,8 @@ class RequestWorker:
             return
         if self.schedule_type == api_requests.ScheduleType.LONG:
             metrics_utils.SKY_APISERVER_LONG_EXECUTORS.inc()
+        elif self.schedule_type == api_requests.ScheduleType.LONG_CPU:
+            metrics_utils.SKY_APISERVER_CPU_EXECUTORS.inc()
         elif self.schedule_type == api_requests.ScheduleType.SHORT:
             metrics_utils.SKY_APISERVER_SHORT_EXECUTORS.inc()
 
@@ -341,7 +373,11 @@ class RequestWorker:
                           if reason else retry_suffix.capitalize())
             # Set request to WAITING status for visibility
             with api_requests.update_request(request_id) as request_task:
-                assert request_task is not None, request_id
+                if request_task is None or request_task.status in (
+                        api_requests.RequestStatus.CANCELLED,
+                        api_requests.RequestStatus.FAILED,
+                        api_requests.RequestStatus.SUCCEEDED):
+                    return
                 request_task.status = api_requests.RequestStatus.WAITING
                 request_task.status_msg = status_msg
             try:
@@ -353,6 +389,15 @@ class RequestWorker:
                 else:
                     time.sleep(retry_wait_seconds)
                     should_reschedule = True
+            except continue_condition.ContinueConditionFailed as wait_err:
+                with api_requests.update_request(request_id) as request_task:
+                    if (request_task is not None and request_task.status
+                            == api_requests.RequestStatus.WAITING):
+                        api_requests.set_exception_stacktrace(wait_err)
+                        request_task.status = api_requests.RequestStatus.FAILED
+                        request_task.finished_at = time.time()
+                        request_task.set_error(wait_err)
+                return
             except Exception as wait_err:  # pylint: disable=broad-except
                 logger.error(
                     f'Continue-condition wait failed for {request_id}: '
@@ -394,6 +439,9 @@ class RequestWorker:
             if metrics_utils.METRICS_ENABLED:
                 if self.schedule_type == api_requests.ScheduleType.LONG:
                     metrics_utils.SKY_APISERVER_LONG_EXECUTORS.set(
+                        total_executors)
+                elif self.schedule_type == api_requests.ScheduleType.LONG_CPU:
+                    metrics_utils.SKY_APISERVER_CPU_EXECUTORS.set(
                         total_executors)
                 elif self.schedule_type == api_requests.ScheduleType.SHORT:
                     metrics_utils.SKY_APISERVER_SHORT_EXECUTORS.set(
@@ -1193,6 +1241,13 @@ def start(
                                 config=config.long_worker_config)
     long_worker.run_in_background()
     workers.append(long_worker)
+
+    if config.cpu_worker_config is not None:
+        cpu_worker = RequestWorker(
+            schedule_type=api_requests.ScheduleType.LONG_CPU,
+            config=config.cpu_worker_config)
+        cpu_worker.run_in_background()
+        workers.append(cpu_worker)
 
     # Start a worker for short requests.
     short_worker = RequestWorker(schedule_type=api_requests.ScheduleType.SHORT,

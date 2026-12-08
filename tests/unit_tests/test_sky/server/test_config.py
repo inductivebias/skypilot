@@ -21,6 +21,22 @@ def test_compute_server_config_on_minimal_deployment(cpu_count, mem_size_gb):
     assert c.queue_backend == config.QueueBackend.MULTIPROCESSING
 
 
+def test_cpu_lane_partitions_the_existing_worker_budget(monkeypatch):
+    with mock.patch('sky.utils.common_utils.get_cpu_count', return_value=4), \
+         mock.patch('sky.utils.common_utils.get_mem_size_gb', return_value=8):
+        baseline = config.compute_server_config(deploy=True)
+        monkeypatch.setenv('SKYPILOT_CPU_LAUNCH_LANE', '1')
+        isolated = config.compute_server_config(deploy=True)
+
+        assert isolated.cpu_worker_config.garanteed_parallelism == 1
+        assert isolated.cpu_worker_config.burstable_parallelism == 0
+        assert isolated.long_worker_config.garanteed_parallelism + 1 == (
+            baseline.long_worker_config.garanteed_parallelism)
+        assert isolated.short_worker_config == baseline.short_worker_config
+        with pytest.raises(ValueError, match='deployment mode'):
+            config.compute_server_config(deploy=False)
+
+
 @mock.patch('sky.utils.common_utils.get_mem_size_gb', return_value=784)
 @mock.patch('sky.utils.common_utils.get_cpu_count', return_value=196)
 def test_compute_server_config_on_large_deployment(cpu_count, mem_size_gb):

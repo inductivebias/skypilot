@@ -427,6 +427,32 @@ async def test_launch_endpoint_passes_auth_user():
         assert args[0] == 'launch-request-id'
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('enabled', 'accelerators', 'expected'), [
+    (True, '', 'long_cpu'),
+    (False, '', 'long'),
+    (True, '  accelerators: A100:1\n', 'long'),
+])
+async def test_launch_endpoint_routes_only_marked_cpu_kubernetes_tasks(
+        monkeypatch, enabled, accelerators, expected):
+    from sky.server.requests import payloads
+
+    if enabled:
+        monkeypatch.setenv('SKYPILOT_CPU_LAUNCH_LANE', '1')
+    request = mock.MagicMock()
+    launch_body = payloads.LaunchBody(
+        task=('name: cpu-job\n'
+              'resources:\n'
+              '  infra: k8s/example\n' + accelerators +
+              '_metadata:\n  launch_executor_lane: cpu\n'),
+        cluster_name='test-cluster',
+    )
+    with mock.patch('sky.server.server.executor.schedule_request_async',
+                    new_callable=mock.AsyncMock) as schedule:
+        await server.launch(launch_body, request)
+    assert schedule.call_args.kwargs['schedule_type'].value == expected
+
+
 # --- Tests for cleanup_unreferenced_file_mounts ---
 
 # A deterministic 64-char hex string used as a blob ID in tests.

@@ -83,6 +83,7 @@ class ServerConfig:
     short_worker_config: WorkerConfig
     num_db_connections_per_worker: int
     queue_backend: QueueBackend
+    cpu_worker_config: Optional[WorkerConfig] = None
 
 
 def compute_server_config(
@@ -196,9 +197,24 @@ def compute_server_config(
             f'processes with {max_parallel_for_long} background workers for '
             f'long requests and will allow at max {max_parallel_for_short} '
             'short requests in parallel.')
+    cpu_worker_config = None
+    if os.environ.get(server_constants.CPU_LAUNCH_LANE_ENV) == '1':
+        if not deploy or max_parallel_for_long < 2:
+            raise ValueError(
+                'CPU launch isolation requires deployment mode and at least '
+                'two long-request workers.')
+        max_parallel_for_long -= 1
+        cpu_worker_config = WorkerConfig(
+            garanteed_parallelism=1,
+            burstable_parallelism=0,
+            num_db_connections_per_worker=num_db_connections_per_worker)
+        if not quiet:
+            logger.info(
+                'Reserved one existing long-request worker for CPU launches.')
     return ServerConfig(
         num_server_workers=num_server_workers,
         queue_backend=queue_backend,
+        cpu_worker_config=cpu_worker_config,
         long_worker_config=WorkerConfig(
             garanteed_parallelism=max_parallel_for_long,
             burstable_parallelism=burstable_parallel_for_long,

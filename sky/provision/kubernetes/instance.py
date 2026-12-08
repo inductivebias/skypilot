@@ -1,5 +1,6 @@
 """Kubernetes instance provisioning."""
 import copy
+import dataclasses
 import datetime
 import json
 import re
@@ -21,6 +22,7 @@ from sky.provision.kubernetes import constants as k8s_constants
 from sky.provision.kubernetes import host_network_probe
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.provision.kubernetes import volume
+from sky.server.requests import continue_condition
 from sky.utils import command_runner
 from sky.utils import common_utils
 from sky.utils import config_utils
@@ -552,6 +554,49 @@ def _update_spinner_message(*, iteration: int, pods: List[Any],
     pass
 
 
+@dataclasses.dataclass
+class _WaitForCpuPod(continue_condition.ContinueCondition):
+    """Wait outside the CPU executor for the same GKE Pod to be scheduled."""
+
+    context: str
+    namespace: str
+    name: str
+    uid: str
+    deadline: float
+
+    def wait(self, *, is_cancelled: Callable[[], bool],
+             fallback_wait_seconds: float) -> bool:
+        interval = max(1, fallback_wait_seconds)
+        while not is_cancelled():
+            try:
+                pod = kubernetes.core_api(self.context).read_namespaced_pod(
+                    self.name, self.namespace, _request_timeout=5)
+            except kubernetes.api_exception() as error:
+                if error.status == 404:
+                    raise continue_condition.ContinueConditionFailed(
+                        f'CPU Pod {self.namespace}/{self.name} disappeared '
+                        'while waiting for capacity.') from error
+            else:
+                if pod.metadata.uid != self.uid or pod.metadata.deletion_timestamp:
+                    raise continue_condition.ContinueConditionFailed(
+                        f'CPU Pod {self.namespace}/{self.name} changed '
+                        'while waiting for capacity.')
+                phase = getattr(pod.status, 'phase', None)
+                if phase in ('Failed', 'Succeeded'):
+                    raise continue_condition.ContinueConditionFailed(
+                        f'CPU Pod {self.namespace}/{self.name} became '
+                        f'{phase} while waiting for capacity.')
+                if pod.spec.node_name:
+                    return not is_cancelled()
+            remaining = self.deadline - time.time()
+            if remaining <= 0:
+                raise continue_condition.ContinueConditionFailed(
+                    f'Timed out waiting for CPU Pod {self.namespace}/{self.name} '
+                    'to be scheduled.')
+            time.sleep(min(interval, remaining))
+        return False
+
+
 @timeline.event
 def _wait_for_pods_to_schedule(namespace, context, new_nodes, timeout: int,
                                cluster_name: str,
@@ -645,6 +690,27 @@ def _wait_for_pods_to_schedule(namespace, context, new_nodes, timeout: int,
                         f'Missing pods: {missing_pods}')
             time.sleep(0.5)
             continue
+
+        if (continue_condition.CPU_LAUNCH_WORKER.get() and autoscaler_type
+                == kubernetes_enums.KubernetesAutoscalerType.GKE.value and
+                len(expected_pod_names) == 1 and context):
+            pod = next(p for p in pods if p.metadata.name in expected_pod_names)
+            created = pod.metadata.creation_timestamp
+            if (not pod.spec.node_name and
+                    getattr(pod.status, 'phase', None) in (None, 'Pending') and
+                    created is not None and pod.metadata.uid):
+                deadline = created.timestamp() + max(
+                    timeout, _AUTOSCALE_DETECTED_TIMEOUT_SECONDS)
+                if time.time() >= deadline:
+                    break
+                # The normal provisioner reuses the existing Pending/Running
+                # Pod when the same request resumes. Use its creation timestamp
+                # so a resume cannot restart the scheduling timeout.
+                raise exceptions.ExecutionPausedError(
+                    f'Waiting for CPU Pod {pod.metadata.name} to be scheduled',
+                    'Kubernetes has not assigned a node yet.', 5,
+                    _WaitForCpuPod(context, namespace, pod.metadata.name,
+                                   pod.metadata.uid, deadline))
 
         # A pod is considered scheduled once the kube-scheduler has bound it
         # to a node (capacity found). We deliberately do not wait for the

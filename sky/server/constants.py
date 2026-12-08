@@ -200,3 +200,6 @@ SERVER_HEARTBEAT_INTERVAL_SECONDS = 600  # 10 minutes
 # that leak (e.g., due to controller crash mid-cleanup) are eventually
 # removed once their TTL has passed.
 EXPIRED_TOKEN_CLEANUP_DAEMON_INTERVAL_SECONDS = 3600  # 1 hour
+
+# Opt in only after coordinating with the scheduler's matching CPU lane.
+CPU_LAUNCH_LANE_ENV = 'SKYPILOT_CPU_LAUNCH_LANE'
