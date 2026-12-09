@@ -612,6 +612,44 @@ it('separates mixed GKE node pools into GPU, CPU jobs, and system capacity', () 
   );
 });
 
+it('shows an autoscaling CPU pool after its last node is removed', () => {
+  const context = 'gke_project_us-central1-a_cluster';
+  const autoscaling = {
+    node_pool: 'deploy-gke-us-central1-cpu-large',
+    accelerators_per_node: 0,
+    instance_type: 'n2d-standard-96',
+    current_nodes: 0,
+    min_nodes: 0,
+    max_nodes: 8,
+  };
+
+  render(
+    <InfrastructureSection
+      title="Kubernetes"
+      isLoading={false}
+      isDataLoaded={true}
+      contexts={[context]}
+      gpus={[]}
+      groupedPerContextGPUs={{ [context]: [] }}
+      groupedPerNodeGPUs={{ [context]: [] }}
+      autoscalingByContext={{ [context]: [autoscaling] }}
+      handleContextClick={() => {}}
+      jobsData={{}}
+      isJobsDataLoading={false}
+      loadedContexts={new Set([context])}
+      isInitialLoad={false}
+    />
+  );
+
+  expect(screen.getAllByText('deploy-gke-us-central1-cpu-large')).toHaveLength(
+    2
+  );
+  expect(screen.getAllByText(/n2d-standard-96/)).toHaveLength(2);
+  expect(screen.getAllByText(/0 min · 8 max/)).toHaveLength(2);
+  expect(screen.getByLabelText('0 of 8 nodes')).toBeInTheDocument();
+  expect(screen.getByTitle('8 autoscaling headroom')).toBeInTheDocument();
+});
+
 it('reports a ready jobs-only node as healthy and shows its restriction', () => {
   render(
     <ContextDetails

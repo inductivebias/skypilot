@@ -267,8 +267,17 @@ function isJobsNodePool(nodes) {
   );
 }
 
-export function groupKubernetesNodePools(nodes, gpuList) {
-  if (!nodes.some((node) => node.node_pool)) {
+export function groupKubernetesNodePools(
+  nodes,
+  gpuList,
+  autoscalingCapacity = []
+) {
+  const autoscalingByPool = new Map(
+    autoscalingCapacity
+      .filter((capacity) => capacity?.node_pool)
+      .map((capacity) => [capacity.node_pool, capacity])
+  );
+  if (!nodes.some((node) => node.node_pool) && autoscalingByPool.size === 0) {
     return [
       {
         nodePool: null,
@@ -279,24 +288,21 @@ export function groupKubernetesNodePools(nodes, gpuList) {
     ];
   }
 
-  const poolNames = new Set(
-    nodes.map((node) => node.node_pool).filter(Boolean)
-  );
-  gpuList
-    .map((gpu) => gpu.node_pool)
-    .filter(Boolean)
-    .forEach((pool) => {
-      poolNames.add(pool);
-    });
+  const poolNames = new Set([
+    ...nodes.map((node) => node.node_pool).filter(Boolean),
+    ...gpuList.map((gpu) => gpu.node_pool).filter(Boolean),
+    ...autoscalingByPool.keys(),
+  ]);
   return Array.from(poolNames)
     .sort()
     .map((nodePool) => {
       const poolNodes = nodes.filter((node) => node.node_pool === nodePool);
       const poolGpus = gpuList.filter((gpu) => gpu.node_pool === nodePool);
-      const autoscaling = poolNodes.find(
-        (node) => node.autoscaling
-      )?.autoscaling;
+      const autoscaling =
+        autoscalingByPool.get(nodePool) ||
+        poolNodes.find((node) => node.autoscaling)?.autoscaling;
       const hasGpu =
+        (autoscaling?.accelerators_per_node || 0) > 0 ||
         poolNodes.some((node) => (node.gpu_total || 0) > 0) ||
         poolGpus.some(
           (gpu) => (gpu.gpu_total || 0) > 0 || (gpu.gpu_max || 0) > 0
@@ -305,7 +311,9 @@ export function groupKubernetesNodePools(nodes, gpuList) {
         ? 'GPU pool'
         : isJobsNodePool(poolNodes)
           ? 'CPU jobs pool'
-          : 'CPU system pool';
+          : poolNodes.length > 0
+            ? 'CPU system pool'
+            : 'CPU pool';
       return {
         nodePool,
         label,
@@ -941,6 +949,7 @@ export function InfrastructureSection({
   contextStats = {},
   jobsData = {},
   demandByContext = {},
+  autoscalingByContext = {},
   isJobsDataLoading = true,
   isClusterDataLoading = true, // Loading state for cluster data
   isSSH = false, // To differentiate between SSH and Kubernetes
@@ -973,7 +982,11 @@ export function InfrastructureSection({
     const typeAgg = aggregateGpuTypes(gpuList);
     const nodePools =
       !isSSH && !isSlurm
-        ? groupKubernetesNodePools(nodes, gpuList)
+        ? groupKubernetesNodePools(
+            nodes,
+            gpuList,
+            autoscalingByContext[context]
+          )
         : [{ nodePool: null, label: null, nodes, typeAgg }];
 
     const contextStatsKey = buildContextStatsKey(context, { isSSH, isSlurm });
@@ -3565,6 +3578,8 @@ export function GPUs() {
   const [kubernetesDemandByContext, setKubernetesDemandByContext] = useState(
     {}
   );
+  const [kubernetesAutoscalingByContext, setKubernetesAutoscalingByContext] =
+    useState({});
   // Track which contexts have had their GPU/node data loaded (for progressive loading)
   const [loadedContexts, setLoadedContexts] = useState(new Set());
   const [allSlurmGPUs, setAllSlurmGPUs] = useState([]);
@@ -3779,6 +3794,7 @@ export function GPUs() {
         setPerContextGPUs([]);
         setPerNodeGPUs([]);
         setKubernetesDemandByContext({});
+        setKubernetesAutoscalingByContext({});
         setContextStats({});
         setContextWorkspaceMap({});
         setContextErrors({});
@@ -3876,6 +3892,7 @@ export function GPUs() {
         setPerContextGPUs([]);
         setPerNodeGPUs([]);
         setKubernetesDemandByContext({});
+        setKubernetesAutoscalingByContext({});
         setContextWorkspaceMap({});
         setContextErrors({});
         setAvailableWorkspaces([]);
@@ -3915,6 +3932,7 @@ export function GPUs() {
           setPerContextGPUs([]);
           setPerNodeGPUs([]);
           setKubernetesDemandByContext({});
+          setKubernetesAutoscalingByContext({});
           setContextErrors({});
           setLoadedContexts(new Set());
         }
@@ -3961,6 +3979,10 @@ export function GPUs() {
               ...prev,
               [context]: gpuData.demand,
             }));
+            setKubernetesAutoscalingByContext((prev) => ({
+              ...prev,
+              [context]: gpuData.autoscalingCapacity,
+            }));
 
             // Update context errors if there was an error
             if (gpuData.error) {
@@ -3976,6 +3998,10 @@ export function GPUs() {
             setKubernetesDemandByContext((prev) => ({
               ...prev,
               [context]: null,
+            }));
+            setKubernetesAutoscalingByContext((prev) => ({
+              ...prev,
+              [context]: [],
             }));
             setContextErrors((prev) => ({
               ...prev,
@@ -4000,6 +4026,7 @@ export function GPUs() {
       setPerContextGPUs([]);
       setPerNodeGPUs([]);
       setKubernetesDemandByContext({});
+      setKubernetesAutoscalingByContext({});
       setContextWorkspaceMap({});
       setContextErrors({});
       setAvailableWorkspaces([]);
@@ -4875,6 +4902,7 @@ export function GPUs() {
         contextStats={contextStats}
         jobsData={sshAndKubeJobsData}
         demandByContext={kubernetesDemandByContext}
+        autoscalingByContext={kubernetesAutoscalingByContext}
         isJobsDataLoading={sshAndKubeJobsDataLoading}
         isClusterDataLoading={clusterDataLoading}
         isSSH={false}

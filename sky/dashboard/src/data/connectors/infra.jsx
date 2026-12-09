@@ -573,6 +573,7 @@ export async function getContextGPUData(context) {
       context,
       perContextGPUs,
       perNodeGPUs: perNodeGPUs,
+      autoscalingCapacity,
       demand: summarizeKubernetesDemand(podObservations, autoscalingCapacity),
       error: null,
     };
@@ -589,6 +590,7 @@ export async function getContextGPUData(context) {
       context,
       perContextGPUs: [],
       perNodeGPUs: [],
+      autoscalingCapacity: [],
       demand: null,
       error: errorMessage,
     };
