@@ -152,6 +152,14 @@ describe('getContextGPUData', () => {
               max_nodes: 50,
               instance_type: 'e2-standard-16',
             },
+            {
+              node_pool: 'cpu-large',
+              accelerators_per_node: 0,
+              current_nodes: 0,
+              min_nodes: 0,
+              max_nodes: 8,
+              instance_type: 'n2d-standard-96',
+            },
           ],
         }),
       }),
@@ -186,6 +194,14 @@ describe('getContextGPUData', () => {
         gpu_max: 12,
       }),
     ]);
+    expect(result.demand.autoscalingCapacity).toContainEqual({
+      node_pool: 'cpu-large',
+      accelerators_per_node: 0,
+      current_nodes: 0,
+      min_nodes: 0,
+      max_nodes: 8,
+      instance_type: 'n2d-standard-96',
+    });
     expect(result.perNodeGPUs[0]).toEqual(
       expect.objectContaining({
         node_pool: 'a100-1',
