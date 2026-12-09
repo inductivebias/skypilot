@@ -28,6 +28,7 @@ import sky
 from sky import sky_logging
 from sky.backends import backend_utils
 from sky.server import common
+from sky.utils import common_utils
 from sky.utils import directory_utils
 
 logger = sky_logging.init_logger(__name__)
@@ -306,6 +307,18 @@ def build_sky_wheel() -> Tuple[pathlib.Path, str]:
         # wheel content hash doesn't change.
         temp_wheel_dir = pathlib.Path(tempfile.gettempdir()) / wheel_hash
         temp_wheel_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy(latest_wheel, temp_wheel_dir)
+        temp_wheel = temp_wheel_dir / latest_wheel.name
+        # Uploads continue after this lock is released. Rewriting the shared
+        # file can truncate a wheel that another launch is still uploading.
+        # Reuse matching bytes, but repair incomplete copies from older callers.
+        if (not temp_wheel.exists() or common_utils.hash_file(
+                str(temp_wheel), 'md5').hexdigest() != wheel_hash):
+            # Stage beside the upload directory, on the same filesystem, so
+            # uploads cannot see the partial copy and rename is atomic.
+            with tempfile.TemporaryDirectory(
+                    dir=temp_wheel_dir.parent) as staging_dir:
+                staged_wheel = pathlib.Path(staging_dir) / latest_wheel.name
+                shutil.copy(latest_wheel, staged_wheel)
+                os.replace(staged_wheel, temp_wheel)
 
     return temp_wheel_dir.absolute(), wheel_hash
