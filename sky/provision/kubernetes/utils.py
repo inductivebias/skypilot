@@ -3349,9 +3349,23 @@ def get_all_kube_context_names() -> List[str]:
         # all_contexts will always have at least one context. If kubeconfig
         # does not have any contexts defined, it will raise ConfigException.
         context_names = [context['name'] for context in all_contexts]
-    except k8s.config.config_exception.ConfigException:
-        # If no config found, continue
-        pass
+    except k8s.config.config_exception.ConfigException as error:
+        # FL:START
+        # Missing/empty context sets are legitimate discovery results. A file
+        # with configured contexts that cannot be loaded is a configuration
+        # failure, not evidence that every requested cluster is absent.
+        for path in get_kubeconfig_paths():
+            if not os.path.isfile(path):
+                continue
+            with open(path, encoding='utf-8') as stream:
+                config = yaml_utils.safe_load(stream)
+            if config is None or (isinstance(config, dict) and
+                                  not config.get('contexts')):
+                continue
+            raise ValueError(
+                f'Failed to read Kubernetes contexts from {path!r}: {error}'
+            ) from error
+        # FL:END
     if is_incluster_config_available():
         context_names.append(kubernetes.in_cluster_context_name())
     return context_names
