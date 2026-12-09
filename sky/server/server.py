@@ -2674,7 +2674,13 @@ async def api_status(
             if request_tasks is None:
                 continue
             for request_task in request_tasks:
-                encoded_request_tasks.append(request_task.readable_encode())
+                # FL:START
+                # Preserve the lightweight display default; an explicit error
+                # selection returns its text without the pickled exception.
+                encoded_request_tasks.append(
+                    request_task.readable_encode(
+                        include_error=fields is not None and 'error' in fields))
+                # FL:END
         return encoded_request_tasks
 
 
