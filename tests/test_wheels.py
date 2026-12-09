@@ -1,13 +1,122 @@
+import concurrent.futures
+import hashlib
+import io
 import os
+import pathlib
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from typing import NamedTuple
 from unittest import mock
+import zipfile
 
 import pytest
 
 from sky.backends import wheel_utils
+
+
+class CachedWheel(NamedTuple):
+    source: pathlib.Path
+    upload: pathlib.Path
+    digest: str
+
+
+def _cached_wheel(tmp_path: pathlib.Path,
+                  monkeypatch: pytest.MonkeyPatch) -> CachedWheel:
+    """Seed a built wheel so publication tests need no pip subprocess."""
+    package = tmp_path / 'sky'
+    package.mkdir()
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, 'w') as wheel:
+        wheel.writestr('sky/__init__.py', 'complete package')
+    contents = archive.getvalue()
+    digest = hashlib.md5(contents, usedforsecurity=False).hexdigest()
+    cache = tmp_path / 'cache'
+    source = cache / digest / f'skypilot-{wheel_utils.sky.__version__}-test.whl'
+    source.parent.mkdir(parents=True)
+    source.write_bytes(contents)
+    uploads = tmp_path / 'uploads'
+    uploads.mkdir()
+    monkeypatch.setattr(wheel_utils, 'SKY_PACKAGE_PATH', package)
+    monkeypatch.setattr(wheel_utils, 'WHEEL_DIR', cache)
+    monkeypatch.setattr(wheel_utils, '_WHEEL_LOCK_PATH',
+                        tmp_path / 'wheel.lock')
+    monkeypatch.setattr(wheel_utils.tempfile, 'tempdir', str(uploads))
+    return CachedWheel(source, uploads / digest / source.name, digest)
+
+
+@pytest.mark.parametrize('cached', ['missing', 'valid', 'truncated', 'wrong'])
+def test_build_wheels_reuses_or_repairs_upload(tmp_path: pathlib.Path,
+                                               monkeypatch: pytest.MonkeyPatch,
+                                               cached: str) -> None:
+    cache = _cached_wheel(tmp_path, monkeypatch)
+    contents = cache.source.read_bytes()
+    if cached != 'missing':
+        cache.upload.parent.mkdir()
+        data = {
+            'valid': contents,
+            'truncated': contents[:10],
+            'wrong': b'x' * len(contents)
+        }[cached]
+        cache.upload.write_bytes(data)
+        os.utime(cache.upload, ns=(1_000_000_000, 1_000_000_000))
+    directory, digest = wheel_utils.build_sky_wheel()
+    assert (directory, digest) == (cache.upload.parent, cache.digest)
+    assert cache.upload.read_bytes() == contents
+    if cached == 'valid':
+        assert cache.upload.stat().st_mtime_ns == 1_000_000_000
+
+
+@pytest.mark.parametrize('copy_fails', [False, True])
+def test_build_wheels_publication_preserves_concurrent_reader(
+        tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
+        copy_fails: bool) -> None:
+    cache = _cached_wheel(tmp_path, monkeypatch)
+    cache.upload.parent.mkdir()
+    previous = b'previous cached bytes'
+    cache.upload.write_bytes(previous)
+    copying, resume = threading.Event(), threading.Event()
+    real_copy = shutil.copy
+
+    def paused_copy(source: pathlib.Path, destination: pathlib.Path) -> str:
+        target = destination
+        if destination.is_dir():
+            target = destination / source.name
+        target.write_bytes(source.read_bytes()[:10])
+        copying.set()
+        assert resume.wait(timeout=10)
+        if copy_fails:
+            raise OSError('interrupted copy')
+        return real_copy(str(source), str(destination))
+
+    # Pause external file I/O halfway through publication. A reader must keep
+    # its original bytes both during the copy and after the atomic replacement.
+    with cache.upload.open(
+            'rb') as reader, concurrent.futures.ThreadPoolExecutor(
+                max_workers=1) as executor:
+        with monkeypatch.context() as patch:
+            patch.setattr(shutil, 'copy', paused_copy)
+            future = executor.submit(wheel_utils.build_sky_wheel)
+            try:
+                assert copying.wait(timeout=10)
+                assert cache.upload.read_bytes() == previous
+                assert list(cache.upload.parent.iterdir()) == [cache.upload]
+            finally:
+                resume.set()
+            if copy_fails:
+                with pytest.raises(OSError, match='interrupted copy'):
+                    future.result(timeout=10)
+            else:
+                future.result(timeout=10)
+        assert reader.read() == previous
+    assert list(cache.upload.parent.parent.iterdir()) == [cache.upload.parent]
+    expected = previous if copy_fails else cache.source.read_bytes()
+    assert cache.upload.read_bytes() == expected
+    # Retry repairs an interrupted copy without a partial upload or held lock.
+    wheel_utils.build_sky_wheel()
+    assert cache.upload.read_bytes() == cache.source.read_bytes()
 
 
 def test_build_wheels():
