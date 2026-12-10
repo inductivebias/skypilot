@@ -1,7 +1,35 @@
 """Unit tests for sky.server.requests.serializers.decoders module."""
+from sky import models
 from sky.jobs import state as managed_jobs
 from sky.schemas.api import responses
 from sky.server.requests.serializers import decoders
+
+
+def test_decode_kubernetes_node_info_cpu_autoscaling_capacity() -> None:
+    result = decoders.decode_kubernetes_node_info({
+        'node_info_dict': {},
+        'hint': '',
+        'autoscaling_capacity': [{
+            'node_pool': 'cpu-pool',
+            'accelerators_per_node': 0,
+            'current_nodes': 1,
+            'min_nodes': 1,
+            'max_nodes': 50,
+            'instance_type': 'e2-standard-16',
+        }],
+    })
+
+    assert result.autoscaling_capacity == [
+        models.KubernetesAutoscalingCapacity(
+            node_pool='cpu-pool',
+            accelerator_type=None,
+            accelerators_per_node=0,
+            current_nodes=1,
+            min_nodes=1,
+            max_nodes=50,
+            instance_type='e2-standard-16',
+        )
+    ]
 
 
 class TestDecodeJobsQueue:

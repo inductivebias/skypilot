@@ -240,6 +240,98 @@ def test_get_allocated_resources_projects_scheduled_and_pending_pod_evidence():
     assert response.released
 
 
+def test_get_allocated_resources_projects_labeled_zero_gpu_pod_evidence():
+    response = _PodListResponse({
+        'items': [{
+            'metadata': {
+                'name': 'cpu-run-pod',
+                'namespace': 'default',
+                'uid': 'cpu-run-pod-uid',
+                'creationTimestamp': '2026-12-02T19:35:43Z',
+                'labels': {
+                    'scheduler/run-id': 'cpu-run',
+                    'scheduler/attempt': '1',
+                },
+            },
+            'status': {
+                'phase': 'Running',
+                'conditions': [{
+                    'type': 'PodScheduled',
+                    'status': 'True',
+                    'lastTransitionTime': '2026-12-02T19:35:44Z',
+                }],
+                'containerStatuses': [{
+                    'name': 'job',
+                    'ready': True,
+                    'restartCount': 0,
+                    'state': {
+                        'running': {
+                            'startedAt': '2026-12-02T19:35:45Z'
+                        }
+                    },
+                }],
+            },
+            'spec': {
+                'nodeName': 'cpu-node-1',
+                'containers': [{
+                    'resources': {
+                        'requests': {
+                            'cpu': '1',
+                            'memory': '10Gi',
+                        }
+                    }
+                }],
+            },
+        }]
+    })
+    core_api = mock.MagicMock()
+    core_api.list_pod_for_all_namespaces.return_value = response
+
+    with mock.patch('sky.provision.kubernetes.utils.kubernetes.core_api',
+                    return_value=core_api), \
+         mock.patch(
+             'sky.provision.kubernetes.utils.get_node_accelerator_count',
+             return_value=0):
+        allocated, _, pod_allocations, pod_observations = (
+            utils.get_allocated_resources_by_node_with_pod_labels(
+                context='test-context',
+                pod_label_keys=[
+                    'scheduler/run-id',
+                    'scheduler/attempt',
+                ]))
+
+    assert allocated == {}
+    assert pod_allocations == []
+    assert pod_observations == [
+        models.KubernetesPodObservation(
+            name='cpu-run-pod',
+            namespace='default',
+            uid='cpu-run-pod-uid',
+            phase='Running',
+            node_name='cpu-node-1',
+            labels={
+                'scheduler/run-id': 'cpu-run',
+                'scheduler/attempt': '1',
+            },
+            accelerators=0,
+            created_at='2026-12-02T19:35:43Z',
+            conditions=[{
+                'type': 'PodScheduled',
+                'status': 'True',
+                'last_transition_time': '2026-12-02T19:35:44Z',
+            }],
+            containers=[{
+                'name': 'job',
+                'ready': True,
+                'restart_count': 0,
+                'state': 'running',
+                'started_at': '2026-12-02T19:35:45Z',
+            }],
+        )
+    ]
+    assert response.released
+
+
 @pytest.mark.parametrize('selector', [
     {},
     {
@@ -382,7 +474,9 @@ def test_get_kubernetes_node_info():
     # Test case 5: CPU-only nodes
     mock_cpu_node_1 = mock.MagicMock()
     mock_cpu_node_1.metadata.name = 'node-4'
-    mock_cpu_node_1.metadata.labels = {}
+    mock_cpu_node_1.metadata.labels = {
+        'cloud.google.com/gke-nodepool': 'deploy-gke-us-central1-cpu',
+    }
     mock_cpu_node_1.status.allocatable = {'cpu': '4', 'memory': '16Gi'}
     mock_cpu_node_1.status.addresses = [
         mock.MagicMock(type='InternalIP', address='10.0.0.1')
@@ -413,6 +507,8 @@ def test_get_kubernetes_node_info():
         assert isinstance(node_info, models.KubernetesNodesInfo)
         assert len(node_info.node_info_dict) == 2
         assert node_info.node_info_dict['node-4'].accelerator_type is None
+        assert (node_info.node_info_dict['node-4'].node_pool ==
+                'deploy-gke-us-central1-cpu')
         assert node_info.node_info_dict['node-4'].total[
             'accelerator_count'] == 0
         assert node_info.node_info_dict['node-4'].free[
@@ -809,7 +905,7 @@ def test_gke_autoscaler_matches_rtxpro6000_node_pool():
         node_pool_accelerators, 'RTXPRO6000', 8)
 
 
-def test_gke_autoscaling_capacity_reads_all_enabled_gpu_pools():
+def test_gke_autoscaling_capacity_reads_all_enabled_pools():
     cluster = {
         'nodePools': [{
             'name': 'a100-1',
@@ -818,6 +914,7 @@ def test_gke_autoscaling_capacity_reads_all_enabled_gpu_pools():
                 'totalMaxNodeCount': 10,
             },
             'config': {
+                'machineType': 'a2-highgpu-1g',
                 'accelerators': [{
                     'acceleratorType': 'nvidia-tesla-a100',
                     'acceleratorCount': '1',
@@ -831,6 +928,7 @@ def test_gke_autoscaling_capacity_reads_all_enabled_gpu_pools():
                 'totalMaxNodeCount': 10,
             },
             'config': {
+                'machineType': 'a2-highgpu-2g',
                 'accelerators': [{
                     'acceleratorType': 'nvidia-tesla-a100',
                     'acceleratorCount': '2',
@@ -842,6 +940,7 @@ def test_gke_autoscaling_capacity_reads_all_enabled_gpu_pools():
                 'enabled': False,
             },
             'config': {
+                'machineType': 'a2-highgpu-4g',
                 'accelerators': [{
                     'acceleratorType': 'nvidia-tesla-a100',
                     'acceleratorCount': '4',
@@ -853,7 +952,9 @@ def test_gke_autoscaling_capacity_reads_all_enabled_gpu_pools():
                 'enabled': True,
                 'totalMaxNodeCount': 5,
             },
-            'config': {},
+            'config': {
+                'machineType': 'e2-standard-16',
+            },
         }]
     }
     service = mock.MagicMock()
@@ -877,6 +978,7 @@ def test_gke_autoscaling_capacity_reads_all_enabled_gpu_pools():
         'current_nodes': 1,
         'min_nodes': 0,
         'max_nodes': 10,
+        'instance_type': 'a2-highgpu-1g',
     }, {
         'node_pool': 'a100-2',
         'accelerator_type': 'A100',
@@ -884,6 +986,14 @@ def test_gke_autoscaling_capacity_reads_all_enabled_gpu_pools():
         'current_nodes': 2,
         'min_nodes': 1,
         'max_nodes': 10,
+        'instance_type': 'a2-highgpu-2g',
+    }, {
+        'node_pool': 'cpu-only',
+        'accelerators_per_node': 0,
+        'current_nodes': 0,
+        'min_nodes': 0,
+        'max_nodes': 5,
+        'instance_type': 'e2-standard-16',
     }]
 
 

@@ -454,6 +454,9 @@ export async function getContextGPUData(context) {
     // Process node info into GPU summaries
     const gpuToData = {};
     const perNodeGPUs = [];
+    const poolAutoscaling = new Map(
+      autoscalingCapacity.map((capacity) => [capacity.node_pool, capacity])
+    );
 
     if (nodeInfoDict && Object.keys(nodeInfoDict).length > 0) {
       for (const nodeName in nodeInfoDict) {
@@ -461,6 +464,8 @@ export async function getContextGPUData(context) {
         if (!nodeData) continue;
 
         const gpuName = nodeData['accelerator_type'] || '-';
+        const nodePool = nodeData['node_pool'] || null;
+        const autoscaling = poolAutoscaling.get(nodePool) || null;
         const totalCount = nodeData['total']?.['accelerator_count'] || 0;
         const freeCount = nodeData['free']?.['accelerators_available'] || 0;
         const isNodeNotReady = isNodeNotReadyForGpus(nodeData);
@@ -474,6 +479,9 @@ export async function getContextGPUData(context) {
           is_ready: nodeData['is_ready'] !== false,
           is_cordoned: nodeData['is_cordoned'] === true,
           taints: nodeData['taints'] || [],
+          node_pool: nodeData['node_pool'] || null,
+          instance_type: autoscaling?.instance_type || null,
+          autoscaling,
           context: context,
           ip_address: nodeData['ip_address'] || null,
           cpu_count: nodeData['cpu_count'] ?? null,
@@ -484,9 +492,11 @@ export async function getContextGPUData(context) {
 
         // Aggregate GPU data per context
         if (totalCount > 0) {
-          if (!gpuToData[gpuName]) {
-            gpuToData[gpuName] = {
+          const gpuKey = `${nodePool || ''}\u0000${gpuName}`;
+          if (!gpuToData[gpuKey]) {
+            gpuToData[gpuKey] = {
               gpu_name: gpuName,
+              node_pool: nodePool,
               gpu_requestable_qty_per_node: 0,
               gpu_total: 0,
               gpu_free: 0,
@@ -494,12 +504,12 @@ export async function getContextGPUData(context) {
               context: context,
             };
           }
-          gpuToData[gpuName].gpu_total += totalCount;
-          gpuToData[gpuName].gpu_free += freeCount;
+          gpuToData[gpuKey].gpu_total += totalCount;
+          gpuToData[gpuKey].gpu_free += freeCount;
           if (isNodeNotReady) {
-            gpuToData[gpuName].gpu_not_ready += totalCount;
+            gpuToData[gpuKey].gpu_not_ready += totalCount;
           }
-          gpuToData[gpuName].gpu_requestable_qty_per_node = totalCount;
+          gpuToData[gpuKey].gpu_requestable_qty_per_node = totalCount;
         }
       }
     }
@@ -523,18 +533,30 @@ export async function getContextGPUData(context) {
       ) {
         return;
       }
-      if (!gpuToData[gpuName]) {
-        gpuToData[gpuName] = {
+      const nodePool = capacity?.node_pool || null;
+      const gpuKey = `${nodePool || ''}\u0000${gpuName}`;
+      let gpu = gpuToData[gpuKey];
+      if (!gpu) {
+        const legacyMatches = Object.values(gpuToData).filter(
+          (entry) => entry.gpu_name === gpuName && !entry.node_pool
+        );
+        if (legacyMatches.length === 1) {
+          [gpu] = legacyMatches;
+        }
+      }
+      if (!gpu) {
+        gpu = {
           gpu_name: gpuName,
+          node_pool: nodePool,
           gpu_requestable_qty_per_node: gpusPerNode,
           gpu_total: 0,
           gpu_free: 0,
           gpu_not_ready: 0,
           context: context,
         };
-        perContextGPUs.push(gpuToData[gpuName]);
+        gpuToData[gpuKey] = gpu;
+        perContextGPUs.push(gpu);
       }
-      const gpu = gpuToData[gpuName];
       gpu.gpu_min ??= gpu.gpu_total;
       gpu.gpu_max ??= gpu.gpu_total;
       gpu.gpu_min += (minNodes - currentNodes) * gpusPerNode;
@@ -551,7 +573,10 @@ export async function getContextGPUData(context) {
       context,
       perContextGPUs,
       perNodeGPUs: perNodeGPUs,
-      demand: summarizeKubernetesDemand(podObservations, autoscalingCapacity),
+      demand: {
+        ...summarizeKubernetesDemand(podObservations, autoscalingCapacity),
+        autoscalingCapacity,
+      },
       error: null,
     };
   } catch (error) {
