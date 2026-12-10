@@ -499,6 +499,14 @@ it('shows Kubernetes jobs, pending pods, and provider queue demand', () => {
 
 it('separates mixed GKE node pools into GPU, CPU jobs, and system capacity', () => {
   const context = 'gke_project_us-central1-a_cluster';
+  const idleCpuPool = {
+    node_pool: 'deploy-gke-us-central1-cpu-large',
+    accelerators_per_node: 0,
+    instance_type: 'n2d-standard-96',
+    current_nodes: 0,
+    min_nodes: 0,
+    max_nodes: 8,
+  };
   const nodes = [
     {
       node_name: 'gpu-node',
@@ -587,7 +595,7 @@ it('separates mixed GKE node pools into GPU, CPU jobs, and system capacity', () 
       groupedPerNodeGPUs={{ [context]: nodes }}
       handleContextClick={() => {}}
       jobsData={{ [`kubernetes/${context}`]: { jobs: 1 } }}
-      demandByContext={{ [context]: null }}
+      demandByContext={{ [context]: { autoscalingCapacity: [idleCpuPool] } }}
       isJobsDataLoading={false}
       loadedContexts={new Set([context])}
       isInitialLoad={false}
@@ -606,6 +614,9 @@ it('separates mixed GKE node pools into GPU, CPU jobs, and system capacity', () 
   expect(screen.getAllByText(/1 min · 50 max/)).toHaveLength(2);
   expect(screen.getByText(/a2-highgpu-2g/)).toBeInTheDocument();
   expect(screen.getByLabelText('1 of 50 nodes')).toBeInTheDocument();
+  expect(screen.getAllByText(idleCpuPool.node_pool)).toHaveLength(2);
+  expect(screen.getAllByText(/n2d-standard-96/)).toHaveLength(2);
+  expect(screen.getByLabelText('0 of 8 nodes')).toBeInTheDocument();
   expect(screen.getByTitle('1 current node')).toHaveClass('bg-green-600');
   expect(screen.getByTitle('49 autoscaling headroom')).toHaveClass(
     'bg-gray-400'

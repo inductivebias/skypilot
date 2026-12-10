@@ -573,7 +573,10 @@ export async function getContextGPUData(context) {
       context,
       perContextGPUs,
       perNodeGPUs: perNodeGPUs,
-      demand: summarizeKubernetesDemand(podObservations, autoscalingCapacity),
+      demand: {
+        ...summarizeKubernetesDemand(podObservations, autoscalingCapacity),
+        autoscalingCapacity,
+      },
       error: null,
     };
   } catch (error) {
