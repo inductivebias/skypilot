@@ -710,6 +710,36 @@ def test_get_kubernetes_node_info():
             'accelerator_count'] == 0
 
 
+def test_get_kubernetes_node_info_reports_coreweave_node_pool(monkeypatch):
+    node = mock.MagicMock()
+    node.metadata.name = 'spot-node'
+    node.metadata.labels = {
+        'compute.coreweave.com/node-pool': 'h100-spot',
+        'skypilot.co/accelerator': 'h100',
+    }
+    node.status.capacity = node.status.allocatable = {'nvidia.com/gpu': '8'}
+    node.status.addresses = []
+    node.is_ready.return_value = True
+    node.is_cordoned.return_value = False
+    node.get_taints.return_value = []
+    monkeypatch.setattr(utils, 'get_kubernetes_nodes', lambda **_: [node])
+    monkeypatch.setattr(utils, 'get_gpu_resource_key',
+                        lambda context: 'nvidia.com/gpu')
+    monkeypatch.setattr(utils, 'get_allocated_resources_by_node', lambda **_: ({
+        'spot-node': 2
+    }, {}))
+    monkeypatch.setattr(utils, '_get_kubernetes_autoscaling_capacity',
+                        lambda context, nodes: [])
+
+    info = utils.get_kubernetes_node_info(
+        context='cks-test').node_info_dict['spot-node']
+
+    assert info.node_pool == 'h100-spot'
+    assert info.accelerator_type == 'H100'
+    assert info.total['accelerator_count'] == 8
+    assert info.free['accelerators_available'] == 6
+
+
 def test_get_all_kube_context_names():
     """Tests get_all_kube_context_names function with KUBECONFIG env var."""
     mock_contexts = [{
