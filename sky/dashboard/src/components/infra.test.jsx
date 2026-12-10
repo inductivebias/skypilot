@@ -497,6 +497,38 @@ it('shows Kubernetes jobs, pending pods, and provider queue demand', () => {
   expect(screen.getByText('Queued nodes')).toBeInTheDocument();
 });
 
+it('classifies Kubernetes pools by accelerator capacity', () => {
+  const nodes = Array.from({ length: 10 }, () => ({
+    node_pool: 'spot',
+    gpu_total: 8,
+  }));
+  const gpus = [
+    { node_pool: 'spot', gpu_name: 'H100', gpu_total: 80, gpu_free: 0 },
+    { node_pool: 'idle', gpu_name: 'H100', gpu_total: 0, gpu_max: 0 },
+  ];
+  const capacity = [
+    {
+      node_pool: 'spot',
+      accelerators_per_node: 8,
+      current_nodes: 10,
+      target_nodes: 18,
+      queued_nodes: 8,
+      max_nodes: 20,
+    },
+    { node_pool: 'idle', accelerators_per_node: 8, max_nodes: 0 },
+    { node_pool: 'cpu', accelerators_per_node: 0, max_nodes: 8 },
+  ];
+
+  const [cpu, idle, spot] = groupKubernetesNodePools(nodes, gpus, capacity);
+  expect(cpu.label).toBe('CPU pool');
+  expect(idle.label).toBe('GPU pool');
+  expect(idle.typeAgg[0]).toMatchObject({ gpu_name: 'H100', gpu_total: 0 });
+  expect(spot.label).toBe('GPU pool');
+  expect(spot.nodes).toHaveLength(10);
+  expect(spot.typeAgg[0]).toMatchObject({ gpu_name: 'H100', gpu_total: 80 });
+  expect(spot.autoscaling.queued_nodes).toBe(8);
+});
+
 it('separates mixed GKE node pools into GPU, CPU jobs, and system capacity', () => {
   const context = 'gke_project_us-central1-a_cluster';
   const idleCpuPool = {

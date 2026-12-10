@@ -9,7 +9,7 @@ import json
 import os
 import re
 import tempfile
-from typing import Optional
+from typing import Dict, Optional
 import unittest
 from unittest import mock
 from unittest.mock import call
@@ -708,6 +708,60 @@ def test_get_kubernetes_node_info():
         assert node_info.node_info_dict['node-cpu-cordoned'].taints == []
         assert node_info.node_info_dict['node-cpu-cordoned'].total[
             'accelerator_count'] == 0
+
+
+@pytest.mark.parametrize(
+    ('pool_labels', 'gpu_count', 'expected_pool'),
+    [
+        ({
+            'compute.coreweave.com/node-pool': 'pool-a'
+        }, 8, 'pool-a'),
+        ({
+            'karpenter.sh/nodepool': 'pool-b'
+        }, 8, 'pool-b'),
+        ({
+            'karpenter.sh/nodepool': 'pool-c'
+        }, 0, 'pool-c'),
+        ({
+            'cloud.google.com/gke-nodepool': 'pool-d',
+            'karpenter.sh/nodepool': 'pool-e',
+        }, 0, 'pool-d'),
+        ({}, 8, None),
+    ],
+)
+def test_get_kubernetes_node_info_reports_provider_pool(
+    monkeypatch: pytest.MonkeyPatch,
+    pool_labels: Dict[str, str],
+    gpu_count: int,
+    expected_pool: Optional[str],
+) -> None:
+    node = mock.MagicMock()
+    node.metadata.name = 'node'
+    node.metadata.labels = pool_labels.copy()
+    if gpu_count:
+        node.metadata.labels['skypilot.co/accelerator'] = 'h100'
+    node.status.capacity = node.status.allocatable = ({
+        'nvidia.com/gpu': str(gpu_count)
+    } if gpu_count else {})
+    node.status.addresses = []
+    node.is_ready.return_value = True
+    node.is_cordoned.return_value = False
+    node.get_taints.return_value = []
+    monkeypatch.setattr(utils, 'get_kubernetes_nodes', lambda **_: [node])
+    monkeypatch.setattr(utils, 'get_gpu_resource_key',
+                        lambda context: 'nvidia.com/gpu')
+    monkeypatch.setattr(utils, 'get_allocated_resources_by_node', lambda **_: ({
+        'node': 0
+    }, {}))
+    monkeypatch.setattr(utils, '_list_cluster_custom_objects',
+                        lambda *args, **kwargs: [])
+
+    info = utils.get_kubernetes_node_info(
+        context='k8s-test').node_info_dict['node']
+
+    assert info.node_pool == expected_pool
+    assert info.total['accelerator_count'] == gpu_count
+    assert info.accelerator_type == ('H100' if gpu_count else None)
 
 
 def test_get_all_kube_context_names():

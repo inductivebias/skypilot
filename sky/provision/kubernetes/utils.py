@@ -4935,8 +4935,10 @@ def get_kubernetes_node_info(
             exclude_keys=get_handled_taint_keys(),
             exclude_key_prefixes=_ROLE_TAINT_KEY_PREFIXES,
             tolerations=configured_tolerations)
-        node_pool = (node.metadata.labels or
-                     {}).get('cloud.google.com/gke-nodepool')
+        labels = node.metadata.labels or {}
+        node_pool = (labels.get('cloud.google.com/gke-nodepool') or
+                     labels.get('compute.coreweave.com/node-pool') or
+                     labels.get('karpenter.sh/nodepool') or None)
         # A node is "tainted" (un-schedulable from a taint perspective) only if
         # it has at least one taint not tolerated by the configured pod
         # tolerations. Without configured tolerations, every retained taint has
