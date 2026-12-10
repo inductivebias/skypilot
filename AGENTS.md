@@ -2,6 +2,17 @@
 
 This document provides guidance for AI assistants working with the SkyPilot codebase.
 
+## Flourish release PRs
+
+Every deployable change in `inductivebias/skypilot`, including dashboard-only fixes, targets
+`flourish/v0.13-production`. Pass that base explicitly to `gh pr create` and verify GitHub
+reports it before building or deploying the PR head.
+
+Check the live Production `/api/health` commit against the remote production branch before
+starting a release PR. If the released commit is missing, open a separate sync PR that
+preserves its ancestry. After Production acceptance, hand the release PR to the maintainer
+for merge and verify that the deployed commit is reachable from the production branch.
+
 ## Project Overview
 
 SkyPilot is a system to run, manage, and scale AI workloads on any AI infrastructure. It provides a unified interface across 25+ cloud providers (AWS, GCP, Azure, Kubernetes, Slurm, and many others), enabling users to launch compute resources, run jobs, and serve models without vendor lock-in.
@@ -266,7 +277,7 @@ When updating dependencies:
 
 ## Pull Request Guidelines
 
-1. **Branch from master**, create descriptive branch name
+1. **Create a descriptive branch** from `master` for upstream work or follow the Flourish release instructions above
 2. **Run `format.sh`** before committing
 3. **Add tests** for core system changes
 4. **Run smoke tests** for significant changes

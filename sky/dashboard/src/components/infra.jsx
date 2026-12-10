@@ -302,6 +302,7 @@ export function groupKubernetesNodePools(
         autoscalingByPool.get(nodePool) ||
         poolNodes.find((node) => node.autoscaling)?.autoscaling;
       const hasGpu =
+        autoscaling?.accelerators_per_node > 0 ||
         poolNodes.some((node) => (node.gpu_total || 0) > 0) ||
         poolGpus.some(
           (gpu) => (gpu.gpu_total || 0) > 0 || (gpu.gpu_max || 0) > 0
