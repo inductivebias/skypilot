@@ -825,8 +825,9 @@ available_node_types:
                 # when mirrors are degraded but not fully down.
                 APT_ACQUIRE_TIMEOUT=30
                 APT_CMD_TIMEOUT=60
-                APT_INSTALL_CMD_TIMEOUT=90
-                APT_OPTS="-o Acquire::http::Timeout=${APT_ACQUIRE_TIMEOUT} -o Acquire::https::Timeout=${APT_ACQUIRE_TIMEOUT} -o Acquire::Retries=0"
+                APT_INSTALL_CMD_TIMEOUT=180
+                APT_DPKG_WAIT_TIMEOUT=30
+                APT_OPTS="-o Acquire::http::Timeout=${APT_ACQUIRE_TIMEOUT} -o Acquire::https::Timeout=${APT_ACQUIRE_TIMEOUT} -o Acquire::Retries=0 -o DPkg::Lock::Timeout=${APT_DPKG_WAIT_TIMEOUT}"
 
                 # Helper: run apt-get update with retries
                 apt_update_with_retries() {
@@ -840,11 +841,11 @@ available_node_types:
                     # apt-get update returns 0 even when sources fail to fetch,
                     # so we also check output for failure indicators.
                     local output
-                    output=$(timeout $APT_CMD_TIMEOUT $(prefix_cmd) env DEBIAN_FRONTEND=noninteractive apt-get update $APT_OPTS 2>&1)
+                    output=$(timeout -k 10 $APT_CMD_TIMEOUT $(prefix_cmd) env DEBIAN_FRONTEND=noninteractive apt-get update $APT_OPTS 2>&1)
                     local rc=$?
                     echo "$output" >> "$log"
-                    if [ $rc -eq 124 ]; then
-                      echo "apt-get update timed out after ${APT_CMD_TIMEOUT}s (attempt $i/$tries)" >> "$log"
+                    if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
+                      echo "apt-get update timed out after ${APT_CMD_TIMEOUT}s (attempt $i/$tries, rc=$rc)" >> "$log"
                     elif [ $rc -eq 0 ] && ! echo "$output" | grep -iq "Failed to fetch"; then
                       set -e; return 0
                     else
@@ -855,6 +856,36 @@ available_node_types:
                   set -e
                   return 1
                 }
+                # Wait for any lingering dpkg/apt-get child from a timed-out
+                # invocation to exit, then repair interrupted dpkg state before
+                # retrying so retries do not overlap or fail with lock errors.
+                repair_dpkg() {
+                  local log="$1"
+                  local waited=0
+                  while [ "$waited" -lt "$APT_DPKG_WAIT_TIMEOUT" ]; do
+                    local busy=0
+                    local f comm
+                    for f in /proc/[0-9]*/comm; do
+                      [ -r "$f" ] || continue
+                      read -r comm < "$f" 2>/dev/null || continue
+                      if [ "$comm" = "dpkg" ] || [ "$comm" = "apt-get" ]; then
+                        busy=1
+                        break
+                      fi
+                    done
+                    [ "$busy" -eq 0 ] && break
+                    sleep 1
+                    waited=$((waited + 1))
+                  done
+                  timeout -k 10 $APT_CMD_TIMEOUT \
+                    $(prefix_cmd) env DEBIAN_FRONTEND=noninteractive \
+                    dpkg --force-confdef --force-confold --configure -a >> "$log" 2>&1 || true
+                  timeout -k 10 $APT_CMD_TIMEOUT \
+                    $(prefix_cmd) env DEBIAN_FRONTEND=noninteractive \
+                    apt-get $APT_OPTS -f install -y >> "$log" 2>&1 || true
+                  $(prefix_cmd) env DEBIAN_FRONTEND=noninteractive \
+                    apt-get clean >> "$log" 2>&1 || true
+                }
                 apt_install_with_retries() {
                   local packages="$@"
                   [ -z "$packages" ] && return 0
@@ -864,7 +895,7 @@ available_node_types:
                   local delay=1
                   local i
                   for i in $(seq 1 $tries); do
-                    timeout $APT_INSTALL_CMD_TIMEOUT \
+                    timeout -k 10 $APT_INSTALL_CMD_TIMEOUT \
                       $(prefix_cmd) env DEBIAN_FRONTEND=noninteractive \
                       apt-get install $APT_OPTS -y \
                       -o Dpkg::Options::="--force-confdef" \
@@ -872,21 +903,19 @@ available_node_types:
                     local rc=$?
                     if [ $rc -eq 0 ]; then
                       set -e; return 0
-                    elif [ $rc -eq 124 ]; then
-                      echo "apt-get install timed out after ${APT_INSTALL_CMD_TIMEOUT}s for: $packages (attempt $i/$tries)" >> "$log"
+                    elif [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
+                      echo "apt-get install timed out after ${APT_INSTALL_CMD_TIMEOUT}s for: $packages (attempt $i/$tries, rc=$rc). Repairing dpkg and retrying..." >> "$log"
                     else
-                      echo "apt-get install failed for: $packages (attempt $i/$tries, rc=$rc). Running -f install and retrying..." >> "$log"
+                      echo "apt-get install failed for: $packages (attempt $i/$tries, rc=$rc). Repairing dpkg and retrying..." >> "$log"
                     fi
-                    DEBIAN_FRONTEND=noninteractive $(prefix_cmd) apt-get -f install -y >> "$log" 2>&1 || true
-                    DEBIAN_FRONTEND=noninteractive $(prefix_cmd) apt-get clean >> "$log" 2>&1 || true
+                    repair_dpkg "$log"
                     [ $i -lt $tries ] && { echo "retrying in ${delay}s" >> "$log"; sleep $delay; delay=$((delay * 2)); }
                   done
                   set -e
                   return 1
                 }
                 apt_update_install_with_retries() {
-                  apt_update_with_retries
-                  apt_install_with_retries "$@"
+                  apt_update_with_retries && apt_install_with_retries "$@"
                 }
                 backup_dir=/etc/apt/sources.list.backup_skypilot
                 backup_source() {
@@ -940,6 +969,7 @@ available_node_types:
                 # conda installation and rsync.
                 set -e
                 INSTALL_FIRST="";
+                REQUIRED_SSH_PACKAGES="";
                 MISSING_PACKAGES="";
                 for pkg in $PACKAGES; do
                   if [ "$pkg" == "netcat" ]; then
@@ -949,6 +979,8 @@ available_node_types:
                   elif ! dpkg -l | grep -q "^ii  $pkg "; then
                     if [ "$pkg" == "curl" ] || [ "$pkg" == "rsync" ] || [ "$pkg" == "wget" ]; then
                       INSTALL_FIRST="$INSTALL_FIRST $pkg";
+                    elif [ "$pkg" == "openssh-server" ]; then
+                      REQUIRED_SSH_PACKAGES="$REQUIRED_SSH_PACKAGES $pkg";
                     else
                       MISSING_PACKAGES="$MISSING_PACKAGES $pkg";
                     fi
@@ -1043,14 +1075,25 @@ available_node_types:
                     }
                   else
                     # No core packages to install, but we still need to update the
-                    # package index for MISSING_PACKAGES.
+                    # package index for REQUIRED_SSH_PACKAGES / MISSING_PACKAGES.
                     apt_update_with_retries >> /tmp/apt-update.log 2>&1 || {
                       echo "apt-get update failed with ${candidate:-default sources}" >> /tmp/apt-update.log
                       continue
                     }
                   fi
 
-                  # INSTALL_FIRST succeeded (or was empty) with this source.
+                  # Install required SSH packages before optional packages so a
+                  # slow optional package (e.g. gcc) cannot block sshd setup, and
+                  # fail over to the next mirror if installation fails.
+                  if [ ! -z "$REQUIRED_SSH_PACKAGES" ]; then
+                    echo "Installing required SSH packages: $REQUIRED_SSH_PACKAGES" >> /tmp/apt-update.log;
+                    apt_install_with_retries $REQUIRED_SSH_PACKAGES >> /tmp/apt-update.log 2>&1 || {
+                      echo "Required SSH package install failed with ${candidate:-default sources}: $REQUIRED_SSH_PACKAGES" >> /tmp/apt-update.log
+                      continue
+                    }
+                  fi
+
+                  # INSTALL_FIRST and REQUIRED_SSH_PACKAGES succeeded (or were empty) with this source.
                   # Install MISSING_PACKAGES individually (optional, some may not exist on certain distros).
                   set +e
                   if [ ! -z "$MISSING_PACKAGES" ]; then
@@ -1059,6 +1102,7 @@ available_node_types:
                       apt_install_with_retries $pkg >> /tmp/apt-update.log 2>&1 || echo "Optional package $pkg installation failed, skip." >> /tmp/apt-update.log;
                     done
                   fi
+                  set -e
 
                   INSTALL_SUCCESS=true
                   break
@@ -1067,14 +1111,14 @@ available_node_types:
                 }
 
                 INSTALL_SUCCESS=false
-                if [ -z "$INSTALL_FIRST" ] && [ -z "$MISSING_PACKAGES" ]; then
+                if [ -z "$INSTALL_FIRST" ] && [ -z "$REQUIRED_SSH_PACKAGES" ] && [ -z "$MISSING_PACKAGES" ]; then
                   echo "All required packages already installed; skipping apt-update/install." >> /tmp/apt-update.log
                   INSTALL_SUCCESS=true
                 else
                   run_apt_install_with_fallback
                 fi
 
-                if [ "$INSTALL_SUCCESS" = "false" ] && [ ! -z "$INSTALL_FIRST" ]; then
+                if [ "$INSTALL_SUCCESS" = "false" ] && { [ ! -z "$INSTALL_FIRST" ] || [ ! -z "$REQUIRED_SSH_PACKAGES" ]; }; then
                   echo "Error: core package installation failed across all sources." >> /tmp/apt-update.log
                   dump_apt_log
                   exit 1
@@ -1105,6 +1149,11 @@ available_node_types:
                 {{ k8s_fusermount_setup_command | indent(16) }}
                 {% endif %}
 
+                if [ ! -f /etc/ssh/sshd_config ]; then
+                  echo "Error: /etc/ssh/sshd_config not found; openssh-server is not installed." >> /tmp/apt-update.log
+                  dump_apt_log
+                  exit 1
+                fi
                 $(prefix_cmd) mkdir -p /var/run/sshd;
                 $(prefix_cmd) sed -i "s/PermitRootLogin prohibit-password/PermitRootLogin yes/" /etc/ssh/sshd_config;
                 $(prefix_cmd) sed "s@session\s*required\s*pam_loginuid.so@session optional pam_loginuid.so@g" -i /etc/pam.d/sshd;
@@ -1738,12 +1787,12 @@ setup_commands:
     # Wait for SSH setup to complete before proceeding
     echo "=== Logs for asynchronous SSH setup ===";
     ([ -f /tmp/apt_ssh_setup_complete ]|| [ -f /tmp/${STEPS[0]}.failed ]) && cat /tmp/${STEPS[0]}.log ||
-    { tail -f -n +1 /tmp/${STEPS[0]}.log & TAIL_PID=$!; echo "Tail PID: $TAIL_PID"; sleep 0.5; until [ -f /tmp/apt_ssh_setup_complete ] || [ -f /tmp/${STEPS[0]}.failed ]; do sleep 0.5; done; kill $TAIL_PID || true; };
+    { tail -f -n +1 /tmp/${STEPS[0]}.log & TAIL_PID=$!; echo "Tail PID: $TAIL_PID"; sleep 0.5; ticks=0; until [ -f /tmp/apt_ssh_setup_complete ] || [ -f /tmp/${STEPS[0]}.failed ]; do sleep 0.5; ticks=$((ticks + 1)); if [ $((ticks % 30)) -eq 0 ]; then echo "Waiting for ${STEPS[0]}..."; fi; done; kill $TAIL_PID || true; };
     [ -f /tmp/${STEPS[0]}.failed ] && { echo "Error: ${STEPS[0]} failed. Exiting."; exit 1; } || true;
 
     echo "=== Logs for asynchronous ray and skypilot installation ===";
     ([ -f /tmp/ray_skypilot_installation_complete ]|| [ -f /tmp/${STEPS[1]}.failed ]) && cat /tmp/${STEPS[1]}.log ||
-    { tail -f -n +1 /tmp/${STEPS[1]}.log & TAIL_PID=$!; echo "Tail PID: $TAIL_PID"; sleep 0.5; until [ -f /tmp/ray_skypilot_installation_complete ] || [ -f /tmp/${STEPS[1]}.failed ]; do sleep 0.5; done; kill $TAIL_PID || true; };
+    { tail -f -n +1 /tmp/${STEPS[1]}.log & TAIL_PID=$!; echo "Tail PID: $TAIL_PID"; sleep 0.5; ticks=0; until [ -f /tmp/ray_skypilot_installation_complete ] || [ -f /tmp/${STEPS[1]}.failed ]; do sleep 0.5; ticks=$((ticks + 1)); if [ $((ticks % 30)) -eq 0 ]; then echo "Waiting for ${STEPS[1]}..."; fi; done; kill $TAIL_PID || true; };
     [ -f /tmp/${STEPS[1]}.failed ] && { echo "Error: ${STEPS[1]} failed. Exiting."; exit 1; } || true;
 
     end_epoch=$(date +%s);

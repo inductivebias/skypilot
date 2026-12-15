@@ -9,6 +9,7 @@ import os
 import shlex
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
+import uuid
 
 from sky import exceptions
 from sky import logs
@@ -316,8 +317,13 @@ def setup_runtime_on_cluster(cluster_name: str, setup_commands: List[str],
     @_auto_retry()
     def _setup_node(runner: command_runner.CommandRunner, log_path: str):
         for cmd in setup_commands:
+            # Guard against truncated exec/SSH streams (e.g. kubectl exec
+            # disconnecting mid-command with exit code 0) so partial setup
+            # cannot be accepted or skip synced wheel installation.
+            sentinel = f'__SKYPILOT_SETUP_CMD_COMPLETE_{uuid.uuid4().hex}__'
+            guarded_cmd = f'(\n{cmd}\n) && printf "\\n{sentinel}\\n"'
             returncode, stdout, stderr = runner.run_setup(
-                cmd,
+                guarded_cmd,
                 stream_logs=False,
                 log_path=log_path,
                 require_outputs=True,
@@ -335,7 +341,7 @@ def setup_runtime_on_cluster(cluster_name: str, setup_commands: List[str],
                 time.sleep(10)
                 retry_cnt += 1
                 returncode, stdout, stderr = runner.run_setup(
-                    cmd,
+                    guarded_cmd,
                     stream_logs=False,
                     log_path=log_path,
                     require_outputs=True,
@@ -347,6 +353,13 @@ def setup_runtime_on_cluster(cluster_name: str, setup_commands: List[str],
                 raise RuntimeError(
                     'Failed to run setup commands on an instance. '
                     f'(exit code {returncode}). Error: '
+                    f'===== stdout ===== \n{stdout}\n'
+                    f'===== stderr ====={stderr}')
+            if sentinel not in stdout.splitlines():
+                raise RuntimeError(
+                    'Setup command exited with code 0 without reaching '
+                    'completion marker (the remote exec/SSH stream likely '
+                    'disconnected prematurely). '
                     f'===== stdout ===== \n{stdout}\n'
                     f'===== stderr ====={stderr}')
 
