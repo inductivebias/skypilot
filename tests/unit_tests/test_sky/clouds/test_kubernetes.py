@@ -2,10 +2,13 @@
 
 import copy
 import os
+import subprocess
+import tempfile
 import unittest
 from unittest import mock
 from unittest.mock import patch
 
+import jinja2
 import pytest
 
 from sky.clouds import kubernetes
@@ -2071,6 +2074,338 @@ class TestKubernetesRayTemplateAptErrorHandling(unittest.TestCase):
         self.assertIn('dump_apt_log', snippet)
         self.assertIn('exit 1', snippet)
         self.assertLess(snippet.index('dump_apt_log'), snippet.index('exit 1'))
+
+    def test_setup_commands_wait_loops_emit_heartbeat(self):
+        """Async setup wait loops must emit heartbeats to prevent idle drops."""
+        snippet = self._slice_between(
+            '# Wait for SSH setup to complete before proceeding',
+            '=== Ray and skypilot dependencies installation completed')
+        self.assertIn('Waiting for ${STEPS[0]}...', snippet)
+        self.assertIn('Waiting for ${STEPS[1]}...', snippet)
+
+    def _prepare_apt_snippet(self,
+                             tmp_dir,
+                             begin_marker,
+                             end_marker,
+                             k8s_apt_mirrors=None):
+        """Extract and hermetically relocate an apt slice from the template."""
+        snippet = self._slice_between(begin_marker, end_marker)
+        rendered = jinja2.Template(snippet).render(
+            k8s_apt_mirrors=k8s_apt_mirrors)
+        log_path = os.path.join(tmp_dir, 'apt-update.log')
+        rendered = rendered.replace('/tmp/apt-update.log', log_path)
+        rendered = rendered.replace('/etc/apt/sources.list.backup_skypilot',
+                                    os.path.join(tmp_dir, 'apt-backup'))
+        rendered = rendered.replace('/etc/apt/sources.list.d/ubuntu.sources',
+                                    os.path.join(tmp_dir, 'ubuntu.sources'))
+        rendered = rendered.replace('/etc/apt/sources.list',
+                                    os.path.join(tmp_dir, 'sources.list'))
+        rendered = rendered.replace('/etc/ssh/sshd_config',
+                                    os.path.join(tmp_dir, 'sshd_config'))
+        return rendered, log_path
+
+    @staticmethod
+    def _write_executable(path, content):
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(content)
+        os.chmod(path, 0o755)
+
+    def test_apt_install_with_retries_repairs_interrupted_dpkg_after_timeout(
+            self):
+        """Timed-out apt-get install runs dpkg --configure -a before retry."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            bin_dir = os.path.join(tmp_dir, 'bin')
+            os.makedirs(bin_dir)
+            trace_file = os.path.join(tmp_dir, 'trace.log')
+            interrupted_file = os.path.join(tmp_dir, 'dpkg_interrupted')
+            attempt_file = os.path.join(tmp_dir, 'install_attempts')
+
+            # Stub sleep so retries run immediately.
+            self._write_executable(os.path.join(bin_dir, 'sleep'),
+                                   '#!/bin/sh\nexit 0\n')
+            # Stub timeout: verify -k 10 is passed and execute wrapped command.
+            self._write_executable(
+                os.path.join(bin_dir, 'timeout'),
+                f'#!/bin/sh\n'
+                f'echo "timeout $*" >> "{trace_file}"\n'
+                f'if [ "$1" = "-k" ]; then shift 2; fi\n'
+                f'shift 1\n'
+                f'exec "$@"\n',
+            )
+            # Stub dpkg: clear interrupted marker only on --configure -a.
+            self._write_executable(
+                os.path.join(bin_dir, 'dpkg'),
+                f'#!/bin/sh\n'
+                f'echo "dpkg $*" >> "{trace_file}"\n'
+                f'case " $* " in\n'
+                f'  *" --configure -a "*) '
+                f'rm -f "{interrupted_file}"; exit 0 ;;\n'
+                f'esac\n'
+                f'exit 0\n',
+            )
+            # Stub apt-get: fail with rc=100 if dpkg is interrupted; first
+            # install attempt leaves dpkg interrupted and exits 124 (timeout).
+            self._write_executable(
+                os.path.join(bin_dir, 'apt-get'),
+                f'#!/bin/sh\n'
+                f'echo "apt-get $*" >> "{trace_file}"\n'
+                f'case " $* " in\n'
+                f'  *" clean "*) exit 0 ;;\n'
+                f'esac\n'
+                f'if [ -f "{interrupted_file}" ]; then\n'
+                f'  echo "E: dpkg was interrupted, you must manually run '
+                f'\'dpkg --configure -a\' to correct the problem." >&2\n'
+                f'  exit 100\n'
+                f'fi\n'
+                f'case " $* " in\n'
+                f'  *" -f install "*) exit 0 ;;\n'
+                f'  *" install "*) \n'
+                f'    n=0\n'
+                f'    [ -f "{attempt_file}" ] && n=$(cat "{attempt_file}")\n'
+                f'    n=$((n + 1))\n'
+                f'    echo "$n" > "{attempt_file}"\n'
+                f'    if [ "$n" -eq 1 ]; then\n'
+                f'      touch "{interrupted_file}"\n'
+                f'      exit 124\n'
+                f'    fi\n'
+                f'    exit 0\n'
+                f'    ;;\n'
+                f'esac\n'
+                f'exit 0\n',
+            )
+
+            snippet, log_path = self._prepare_apt_snippet(
+                tmp_dir, 'APT_ACQUIRE_TIMEOUT=30',
+                'backup_dir=/etc/apt/sources.list.backup_skypilot')
+            script = ('prefix_cmd() { echo ""; }\n'
+                      f'{snippet}\n'
+                      'apt_install_with_retries gcc\n')
+            env = os.environ.copy()
+            env['PATH'] = f'{bin_dir}:{env["PATH"]}'
+            proc = subprocess.run(['/bin/bash', '-c', script],
+                                  env=env,
+                                  capture_output=True,
+                                  text=True,
+                                  check=False)
+            self.assertEqual(proc.returncode, 0,
+                             f'stdout={proc.stdout}\nstderr={proc.stderr}')
+
+            with open(trace_file, 'r', encoding='utf-8') as f:
+                trace = f.read().splitlines()
+
+            # timeout must use -k 10 to prevent lingering apt-get processes.
+            timeout_calls = [
+                line for line in trace if line.startswith('timeout ')
+            ]
+            self.assertTrue(timeout_calls)
+            for line in timeout_calls:
+                self.assertIn('timeout -k 10 ', line)
+
+            # dpkg --configure -a must run after the timed-out install and
+            # before apt-get -f install and the retry.
+            dpkg_idx = next(i for i, l in enumerate(trace)
+                            if l.startswith('dpkg ') and '--configure -a' in l)
+            fix_idx = next(i for i, l in enumerate(trace)
+                           if l.startswith('apt-get ') and '-f install' in l)
+            install_indices = [
+                i for i, l in enumerate(trace)
+                if l.startswith('apt-get install ') and 'gcc' in l
+            ]
+            self.assertEqual(len(install_indices), 2)
+            self.assertLess(install_indices[0], dpkg_idx)
+            self.assertLess(dpkg_idx, fix_idx)
+            self.assertLess(fix_idx, install_indices[1])
+
+            with open(log_path, 'r', encoding='utf-8') as f:
+                log_text = f.read()
+            self.assertIn('Repairing dpkg and retrying', log_text)
+
+    def test_apt_update_install_short_circuits_on_update_failure(self):
+        """apt_update_install_with_retries skips install if update fails."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            bin_dir = os.path.join(tmp_dir, 'bin')
+            os.makedirs(bin_dir)
+            trace_file = os.path.join(tmp_dir, 'trace.log')
+
+            self._write_executable(os.path.join(bin_dir, 'sleep'),
+                                   '#!/bin/sh\nexit 0\n')
+            self._write_executable(
+                os.path.join(bin_dir, 'timeout'),
+                '#!/bin/sh\n'
+                'if [ "$1" = "-k" ]; then shift 2; fi\n'
+                'shift 1\n'
+                'exec "$@"\n',
+            )
+            self._write_executable(
+                os.path.join(bin_dir, 'apt-get'),
+                f'#!/bin/sh\necho "apt-get $*" >> "{trace_file}"\nexit 100\n',
+            )
+
+            snippet, _ = self._prepare_apt_snippet(
+                tmp_dir, 'APT_ACQUIRE_TIMEOUT=30',
+                'backup_dir=/etc/apt/sources.list.backup_skypilot')
+            script = ('prefix_cmd() { echo ""; }\n'
+                      f'{snippet}\n'
+                      'apt_update_install_with_retries curl || '
+                      'echo "SHORT_CIRCUITED"\n')
+            env = os.environ.copy()
+            env['PATH'] = f'{bin_dir}:{env["PATH"]}'
+            proc = subprocess.run(['/bin/bash', '-c', script],
+                                  env=env,
+                                  capture_output=True,
+                                  text=True,
+                                  check=False)
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn('SHORT_CIRCUITED', proc.stdout)
+            with open(trace_file, 'r', encoding='utf-8') as f:
+                trace = f.read()
+            self.assertIn('apt-get update', trace)
+            self.assertNotIn('apt-get install', trace)
+
+    def test_openssh_server_install_failure_fails_closed_and_dumps_apt_log(
+            self):
+        """Failed openssh-server install dumps apt log and exits non-zero."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            bin_dir = os.path.join(tmp_dir, 'bin')
+            os.makedirs(bin_dir)
+            trace_file = os.path.join(tmp_dir, 'trace.log')
+
+            self._write_executable(os.path.join(bin_dir, 'sleep'),
+                                   '#!/bin/sh\nexit 0\n')
+            self._write_executable(
+                os.path.join(bin_dir, 'timeout'),
+                '#!/bin/sh\n'
+                'if [ "$1" = "-k" ]; then shift 2; fi\n'
+                'shift 1\n'
+                'exec "$@"\n',
+            )
+            # Core packages installed; openssh-server and gcc are missing.
+            self._write_executable(
+                os.path.join(bin_dir, 'dpkg'),
+                '#!/bin/sh\n'
+                'if [ "$1" = "-l" ]; then\n'
+                '  printf "ii  rsync \\nii  curl \\nii  wget \\n'
+                'ii  netcat-openbsd \\nii  fuse3 \\nii  patch \\n'
+                'ii  pciutils \\n"\n'
+                '  exit 0\n'
+                'fi\n'
+                'exit 0\n',
+            )
+            self._write_executable(
+                os.path.join(bin_dir, 'apt-get'),
+                f'#!/bin/sh\n'
+                f'echo "apt-get $*" >> "{trace_file}"\n'
+                f'case " $* " in\n'
+                f'  *" update "*|*" clean "*|*" -f install "*) exit 0 ;;\n'
+                f'  *" openssh-server "*)\n'
+                f'    echo "E: Unable to locate package openssh-server" >&2\n'
+                f'    exit 100\n'
+                f'    ;;\n'
+                f'esac\n'
+                f'exit 0\n',
+            )
+
+            snippet, log_path = self._prepare_apt_snippet(
+                tmp_dir,
+                'APT_ACQUIRE_TIMEOUT=30',
+                '{% if k8s_enable_docker_all',
+                k8s_apt_mirrors=[],
+            )
+            script = ('prefix_cmd() { echo ""; }\n'
+                      f'{snippet}\n'
+                      'echo "REACHED_SSHD_SETUP"\n')
+            env = os.environ.copy()
+            env['PATH'] = f'{bin_dir}:{env["PATH"]}'
+            proc = subprocess.run(['/bin/bash', '-c', script],
+                                  env=env,
+                                  capture_output=True,
+                                  text=True,
+                                  check=False)
+
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn('REACHED_SSHD_SETUP', proc.stdout)
+            # dump_apt_log must surface the real apt error to stderr.
+            self.assertIn('E: Unable to locate package openssh-server',
+                          proc.stderr)
+            with open(log_path, 'r', encoding='utf-8') as f:
+                log_text = f.read()
+            self.assertNotIn(
+                'Optional package openssh-server installation failed, skip.',
+                log_text)
+            with open(trace_file, 'r', encoding='utf-8') as f:
+                trace = f.read()
+            self.assertIn('openssh-server', trace)
+            # Optional gcc must not run when required openssh-server failed.
+            self.assertNotIn(' gcc', trace)
+
+    def test_openssh_server_installed_before_optional_packages(self):
+        """Required openssh-server installs before optional packages."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            bin_dir = os.path.join(tmp_dir, 'bin')
+            os.makedirs(bin_dir)
+            trace_file = os.path.join(tmp_dir, 'trace.log')
+
+            self._write_executable(os.path.join(bin_dir, 'sleep'),
+                                   '#!/bin/sh\nexit 0\n')
+            self._write_executable(
+                os.path.join(bin_dir, 'timeout'),
+                '#!/bin/sh\n'
+                'if [ "$1" = "-k" ]; then shift 2; fi\n'
+                'shift 1\n'
+                'exec "$@"\n',
+            )
+            self._write_executable(
+                os.path.join(bin_dir, 'dpkg'),
+                '#!/bin/sh\n'
+                'if [ "$1" = "-l" ]; then\n'
+                '  printf "ii  rsync \\nii  curl \\nii  wget \\n'
+                'ii  netcat-openbsd \\nii  fuse3 \\nii  patch \\n'
+                'ii  pciutils \\n"\n'
+                '  exit 0\n'
+                'fi\n'
+                'exit 0\n',
+            )
+            self._write_executable(
+                os.path.join(bin_dir, 'apt-get'),
+                f'#!/bin/sh\n'
+                f'echo "apt-get $*" >> "{trace_file}"\n'
+                f'case " $* " in\n'
+                f'  *" gcc "*) exit 100 ;;\n'
+                f'esac\n'
+                f'exit 0\n',
+            )
+
+            snippet, log_path = self._prepare_apt_snippet(
+                tmp_dir,
+                'APT_ACQUIRE_TIMEOUT=30',
+                '{% if k8s_enable_docker_all',
+                k8s_apt_mirrors=[],
+            )
+            script = ('prefix_cmd() { echo ""; }\n'
+                      f'{snippet}\n'
+                      'echo "APT_STEP_DONE"\n')
+            env = os.environ.copy()
+            env['PATH'] = f'{bin_dir}:{env["PATH"]}'
+            proc = subprocess.run(['/bin/bash', '-c', script],
+                                  env=env,
+                                  capture_output=True,
+                                  text=True,
+                                  check=False)
+
+            self.assertEqual(proc.returncode, 0,
+                             f'stdout={proc.stdout}\nstderr={proc.stderr}')
+            self.assertIn('APT_STEP_DONE', proc.stdout)
+            with open(trace_file, 'r', encoding='utf-8') as f:
+                trace = f.read().splitlines()
+            ssh_idx = next(i for i, l in enumerate(trace)
+                           if 'apt-get install' in l and 'openssh-server' in l)
+            gcc_idx = next(i for i, l in enumerate(trace)
+                           if 'apt-get install' in l and ' gcc' in l)
+            self.assertLess(ssh_idx, gcc_idx)
+            with open(log_path, 'r', encoding='utf-8') as f:
+                self.assertIn(
+                    'Optional package gcc installation failed, skip.',
+                    f.read())
 
 
 class TestEphemeralStorageValidation(unittest.TestCase):
