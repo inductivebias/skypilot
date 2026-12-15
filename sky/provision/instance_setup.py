@@ -27,6 +27,7 @@ from sky.utils import accelerator_registry
 from sky.utils import command_runner
 from sky.utils import common_utils
 from sky.utils import env_options
+from sky.utils import message_utils
 from sky.utils import resources_utils
 from sky.utils import source_utils
 from sky.utils import subprocess_utils
@@ -134,25 +135,218 @@ _READ_RAY_PORT_PY = (
 _RAY_PORT_COMMAND = (
     f'RAY_PORT=$({constants.SKY_PYTHON_CMD} -c "{_READ_RAY_PORT_PY}" '
     f'2> /dev/null || echo {constants.SKY_REMOTE_RAY_PORT});'
-    f'{constants.SKY_PYTHON_CMD} -c "from sky.utils import message_utils; '
-    'print(message_utils.encode_payload({\'ray_port\': $RAY_PORT}))"')
+    'printf \'<sky-payload>{"ray_port": %s}</sky-payload>\\n\' "$RAY_PORT"')
 
 # Command that calls `ray status` with SkyPilot's Ray port set.
 RAY_STATUS_WITH_SKY_RAY_PORT_COMMAND = (
     f'{_RAY_PORT_COMMAND}; '
     f'RAY_ADDRESS=127.0.0.1:$RAY_PORT {constants.SKY_RAY_CMD} status')
 
-# Command that waits for the ray status to be initialized. Otherwise, a later
-# `sky status -r` may fail due to the ray cluster not being ready.
-# Reads SKYPILOT_RAY_PORT (exported by the hostNetwork probe) rather than
-# the constants.RAY_STATUS literal — the probe picks a dynamic port.
+# Marker written after ray_head_start_command finishes
+# RAY_HEAD_WAIT_INITIALIZED_COMMAND.
+_RAY_HEAD_READY_FILE = '/tmp/ray_head_ready'
+_RUNTIME_SETUP_FAILED_FILE = '/tmp/runtime-setup.failed'
+
+# Skip invoking `ray stop` (a full Python + Ray CLI import taking ~2-3s on
+# 1 vCPU) on fresh containers where no raylet process is running.
+_STOP_RAY_IF_RUNNING_CMD = (
+    'if grep -qa raylet /proc/[0-9]*/cmdline 2>/dev/null; then '
+    f'{constants.SKY_RAY_CMD} stop; fi; ')
+
+_RAY_HEAD_WAIT_SCRIPT = """\
+import os
+import subprocess
+import sys
+import time
+
+port = os.environ.get('SKYPILOT_RAY_PORT') or sys.argv[1]
+ray_cmd = sys.argv[2]
+addr = f'127.0.0.1:{port}'
+try:
+    from ray._private.gcs_utils import GcsClient
+    client = GcsClient(address=addr)
+    while not client.internal_kv_get(
+            b'autoscaler_cluster_status', namespace=b'autoscaler'):
+        print('Waiting ray cluster to be initialized', flush=True)
+        time.sleep(0.2)
+    sys.exit(0)
+except Exception:
+    pass
+
+env = dict(os.environ, RAY_ADDRESS=addr)
+while True:
+    proc = subprocess.run(
+        ray_cmd + ' status',
+        shell=True,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    if 'No cluster status.' not in proc.stdout:
+        break
+    print('Waiting ray cluster to be initialized', flush=True)
+    time.sleep(0.5)
+"""
+
+_RAY_HEAD_WAIT_SCRIPT_B64 = base64.b64encode(
+    _RAY_HEAD_WAIT_SCRIPT.encode('utf-8')).decode('ascii')
+
+# Command that waits for the ray status to be initialized in a single Python
+# process (importing Ray once instead of once per poll). Reads SKYPILOT_RAY_PORT
+# (exported by the hostNetwork probe) rather than only SKY_REMOTE_RAY_PORT.
 RAY_HEAD_WAIT_INITIALIZED_COMMAND = (
-    'while `RAY_ADDRESS=127.0.0.1:${SKYPILOT_RAY_PORT:-'
-    f'{constants.SKY_REMOTE_RAY_PORT}}} '
-    f'{constants.SKY_RAY_CMD} status | grep -q "No cluster status."`; do '
-    'sleep 0.5; '
-    'echo "Waiting ray cluster to be initialized"; '
-    'done;')
+    f'{constants.SKY_PYTHON_CMD} -c '
+    f'"import base64; exec(base64.b64decode(\'{_RAY_HEAD_WAIT_SCRIPT_B64}\'))" '
+    f'{constants.SKY_REMOTE_RAY_PORT} {shlex.quote(constants.SKY_RAY_CMD)};')
+
+_WAIT_K8S_RAY_READY_SCRIPT = """\
+import json
+import os
+import runpy
+import socket
+import subprocess
+import sys
+import time
+
+expected_nodes = int(sys.argv[1])
+timeout_s = float(sys.argv[2])
+start_skylet = sys.argv[3] == '1'
+default_port = int(sys.argv[4])
+port_relpath = sys.argv[5]
+ready_marker = sys.argv[6]
+failed_marker = sys.argv[7]
+ray_cmd = sys.argv[8]
+runtime_env_key = sys.argv[9]
+
+deadline = time.monotonic() + timeout_s
+runtime_dir = os.path.expanduser(os.environ.get(runtime_env_key, '~'))
+port_file = os.path.join(runtime_dir, port_relpath)
+
+port_seen_at = None
+while time.monotonic() < deadline:
+    if os.path.exists(failed_marker):
+        break
+    if os.path.isfile(port_file):
+        if expected_nodes > 1 or os.path.isfile(ready_marker):
+            break
+        now = time.monotonic()
+        if port_seen_at is None:
+            port_seen_at = now
+        elif now - port_seen_at >= 5.0:
+            # Compatibility fallback for pods without ready_marker.
+            break
+    time.sleep(0.1)
+
+ray_port = default_port
+if os.path.isfile(port_file):
+    try:
+        with open(port_file, 'r', encoding='utf-8') as f:
+            ray_port = int(json.load(f)['ray_port'])
+    except Exception:
+        ray_port = default_port
+
+
+def _tcp_open(port: int) -> bool:
+    try:
+        with socket.create_connection(('127.0.0.1', port), timeout=1.0):
+            return True
+    except OSError:
+        return False
+
+
+healthy = False
+head_needs_restart = True
+
+if (expected_nodes == 1 and os.path.isfile(ready_marker)
+        and _tcp_open(ray_port)):
+    healthy = True
+    head_needs_restart = False
+else:
+    addr = f'127.0.0.1:{ray_port}'
+    checked_via_gcs = False
+    try:
+        from ray._private.gcs_utils import GcsClient
+        from ray._private.state import GlobalStateAccessor
+        from ray._raylet import GcsClientOptions
+        from ray.core.generated.gcs_pb2 import GcsNodeInfo
+
+        opts = GcsClientOptions.from_gcs_address(addr)
+        accessor = GlobalStateAccessor(opts)
+        accessor.connect()
+        gcs_client = GcsClient(address=addr)
+        checked_via_gcs = True
+        while True:
+            alive = 0
+            for raw in accessor.get_node_table():
+                info = GcsNodeInfo()
+                info.ParseFromString(raw)
+                if info.state == GcsNodeInfo.ALIVE:
+                    alive += 1
+            has_status = bool(
+                gcs_client.internal_kv_get(
+                    b'autoscaler_cluster_status', namespace=b'autoscaler'
+                )
+            )
+            if alive >= 1:
+                head_needs_restart = False
+            if alive == expected_nodes and has_status:
+                healthy = True
+                break
+            if time.monotonic() >= deadline or os.path.exists(failed_marker):
+                break
+            time.sleep(0.2)
+    except Exception:
+        if not checked_via_gcs:
+            env = dict(os.environ, RAY_ADDRESS=addr)
+            while True:
+                proc = subprocess.run(
+                    ray_cmd + ' status',
+                    shell=True,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    head_needs_restart = False
+                    out = proc.stdout
+                    s = out.find('Active:')
+                    e = out.find('Pending:', s) if s != -1 else -1
+                    if s != -1 and e != -1:
+                        active = sum(
+                            1 for ln in out[s:e].splitlines()
+                            if ln.strip() and not ln.startswith('Active:')
+                        )
+                        if active == expected_nodes:
+                            healthy = True
+                            break
+                if time.monotonic() >= deadline or os.path.exists(failed_marker):
+                    break
+                time.sleep(0.5)
+
+skylet_started = False
+if healthy and start_skylet:
+    try:
+        runpy.run_module('sky.skylet.attempt_skylet', run_name='__main__')
+        skylet_started = True
+    except Exception as exc:
+        print(f'Fused attempt_skylet failed (will fall back): {exc}',
+              file=sys.stderr, flush=True)
+
+payload = json.dumps({
+    'ray_port': ray_port,
+    'ray_cluster_healthy': healthy,
+    'head_ray_needs_restart': head_needs_restart,
+    'skylet_started': skylet_started,
+})
+print(f'<sky-payload>{payload}</sky-payload>', flush=True)
+"""
+
+_WAIT_K8S_RAY_READY_SCRIPT_B64 = base64.b64encode(
+    _WAIT_K8S_RAY_READY_SCRIPT.encode('utf-8')).decode('ascii')
 
 # Restart skylet when the version does not match to keep the skylet up-to-date.
 # We need to activate the python environment to make sure autostop in skylet
@@ -430,7 +624,8 @@ def ray_head_start_command(custom_resource: Optional[str],
             ray_options += f' --{key}={value}'
 
     cmd = (
-        _host_network_probe_cmd('head') + f'{constants.SKY_RAY_CMD} stop; '
+        _host_network_probe_cmd('head') +
+        f'rm -f {_RAY_HEAD_READY_FILE}; ' + _STOP_RAY_IF_RUNNING_CMD +
         'RAY_SCHEDULER_EVENTS=0 RAY_DEDUP_LOGS=0 '
         # worker_maximum_startup_concurrency controls the maximum number of
         # workers that can be started concurrently. However, it also controls
@@ -448,7 +643,8 @@ def ray_head_start_command(custom_resource: Optional[str],
         # the warning when the worker count is >12x CPUs.
         'RAY_worker_maximum_startup_concurrency=$(( 3 * $(nproc --all) )) '
         f'{constants.SKY_RAY_CMD} start --head {ray_options} || exit 1;' +
-        _RAY_PRLIMIT + DUMP_RAY_PORTS + RAY_HEAD_WAIT_INITIALIZED_COMMAND)
+        _RAY_PRLIMIT + DUMP_RAY_PORTS + RAY_HEAD_WAIT_INITIALIZED_COMMAND +
+        f' touch {_RAY_HEAD_READY_FILE};')
     return cmd
 
 
@@ -485,7 +681,7 @@ def ray_worker_start_command(custom_resource: Optional[str],
             'grep "gcs-address=${SKYPILOT_RAY_HEAD_IP}:${SKYPILOT_RAY_PORT}" '
             f'|| {{ {cmd} }}')
     else:
-        cmd = f'{constants.SKY_RAY_CMD} stop; ' + cmd
+        cmd = _STOP_RAY_IF_RUNNING_CMD + cmd
     return _host_network_probe_cmd('worker') + cmd
 
 
@@ -605,6 +801,131 @@ def start_ray_on_worker_nodes(cluster_name: str, no_restart: bool,
                                    f'===== stderr ====={stderr}')
 
 
+def _build_skylet_env_var_cmd(
+    cluster_name: resources_utils.ClusterName,
+    cluster_info: common.ClusterInfo,
+    launched_resources: resources_lib.Resources,
+) -> str:
+    """Builds shell exports for skylet environment variables."""
+    # Avoid circular import.
+    # pylint: disable=import-outside-toplevel
+    from sky.utils import controller_utils
+
+    env_vars = {
+        k: str(v) for (k, v) in env_options.Options.all_options().items()
+    }
+    is_controller = controller_utils.Controllers.from_name(
+        cluster_name.display_name) is not None
+    is_kubernetes = cluster_info.provider_name == 'kubernetes'
+    if is_controller and is_kubernetes:
+        # For jobs/serve controller, we pass in the CPU and memory limits
+        # when starting the skylet to handle cases where these env vars
+        # are not set on the cluster's pod spec. The skylet will read
+        # these env vars when starting (ManagedJobEvent.start()) and write
+        # it to disk.
+        resources = launched_resources.assert_launchable()
+        vcpus, mem = resources.cloud.get_vcpus_mem_from_instance_type(
+            resources.instance_type)
+        if vcpus is not None:
+            env_vars['SKYPILOT_POD_CPU_CORE_LIMIT'] = str(vcpus)
+        if mem is not None:
+            env_vars['SKYPILOT_POD_MEMORY_GB_LIMIT'] = str(mem)
+
+    # Cluster placement, accelerator, and provenance context for
+    # skylet's heartbeat event (sky/skylet/events.py:
+    # UsageHeartbeatReportEvent). cloud / region / zone / instance_type
+    # / use_spot come from launched_resources directly — they reflect
+    # the actual placement and aren't on cluster_info. The user hash
+    # comes from the orchestrator process so the heartbeat carries
+    # the launching user, not whatever identity the head node would
+    # generate on its own.
+    env_vars['SKYPILOT_HEARTBEAT_NUM_NODES'] = str(cluster_info.num_instances)
+    env_vars['SKYPILOT_HEARTBEAT_USER'] = common_utils.get_user_hash()
+    env_vars['SKYPILOT_HEARTBEAT_USE_SPOT'] = (
+        '1' if launched_resources.use_spot else '0')
+    if launched_resources.cloud is not None:
+        env_vars['SKYPILOT_HEARTBEAT_CLOUD'] = str(launched_resources.cloud)
+    if launched_resources.region is not None:
+        env_vars['SKYPILOT_HEARTBEAT_REGION'] = launched_resources.region
+    if launched_resources.zone is not None:
+        env_vars['SKYPILOT_HEARTBEAT_ZONE'] = launched_resources.zone
+    if launched_resources.instance_type is not None:
+        env_vars['SKYPILOT_HEARTBEAT_INSTANCE_TYPE'] = (
+            launched_resources.instance_type)
+    accelerators = launched_resources.accelerators or {}
+    if accelerators:
+        gpu_type, count = next(iter(accelerators.items()))
+        env_vars['SKYPILOT_HEARTBEAT_GPU_TYPE'] = str(gpu_type)
+        env_vars['SKYPILOT_HEARTBEAT_GPUS_PER_NODE'] = str(int(count))
+
+    # Quote values so shell metacharacters in any field (e.g. an
+    # exotic K8s context derived region/zone, a hyphenated GPU type,
+    # or a future env var that carries a path or sentence) cannot
+    # break the export. shlex.quote is a no-op on plain alphanumerics.
+    return '; '.join(
+        f'export {k}={shlex.quote(v)}' for k, v in env_vars.items())
+
+
+@timeline.event
+def wait_for_k8s_ray_ready(
+    head_runner: command_runner.CommandRunner,
+    cluster_name: resources_utils.ClusterName,
+    cluster_info: common.ClusterInfo,
+    launched_resources: resources_lib.Resources,
+    timeout_s: int = 90,
+    fuse_skylet: bool = False,
+) -> Tuple[int, bool, bool, bool]:
+    """Wait for async K8s Ray startup (and optionally start skylet) in one exec.
+
+    Replaces repeated controller-side kubectl exec polls with a single exec and
+    single Python process. On single-node pods with _RAY_HEAD_READY_FILE, avoids
+    importing Ray entirely.
+
+    Returns:
+        (ray_port, ray_cluster_healthy, head_ray_needs_restart, skylet_started)
+    """
+    prefix = ''
+    if fuse_skylet:
+        set_usage_run_id_cmd = _set_usage_run_id_cmd()
+        set_skypilot_env_var_cmd = _build_skylet_env_var_cmd(
+            cluster_name, cluster_info, launched_resources)
+        prefix = (f'{set_usage_run_id_cmd}; {set_skypilot_env_var_cmd}; '
+                  f'{constants.ACTIVATE_SKY_REMOTE_PYTHON_ENV}; ')
+    cmd = (
+        f'{prefix}{constants.SKY_PYTHON_CMD} -c '
+        f'"import base64; '
+        f'exec(base64.b64decode(\'{_WAIT_K8S_RAY_READY_SCRIPT_B64}\'))" '
+        f'{cluster_info.num_instances} {timeout_s} '
+        f'{"1" if fuse_skylet else "0"} '
+        f'{constants.SKY_REMOTE_RAY_PORT} '
+        f'{shlex.quote(constants.SKY_REMOTE_RAY_PORT_FILE)} '
+        f'{shlex.quote(_RAY_HEAD_READY_FILE)} '
+        f'{shlex.quote(_RUNTIME_SETUP_FAILED_FILE)} '
+        f'{shlex.quote(constants.SKY_RAY_CMD)} '
+        f'{shlex.quote(constants.SKY_RUNTIME_DIR_ENV_VAR_KEY)}')
+    log_path_abs = str(provision_logging.get_log_path())
+    returncode, stdout, _ = head_runner.run(
+        cmd,
+        stream_logs=False,
+        require_outputs=True,
+        log_path=log_path_abs,
+        source_bashrc=fuse_skylet,
+    )
+    if returncode != 0:
+        return constants.SKY_REMOTE_RAY_PORT, False, True, False
+    ok, payload = message_utils.decode_payload(stdout, raise_for_mismatch=False)
+    if not ok or not isinstance(payload, dict):
+        return constants.SKY_REMOTE_RAY_PORT, False, True, False
+    ray_port = int(payload.get('ray_port', constants.SKY_REMOTE_RAY_PORT))
+    ray_cluster_healthy = bool(payload.get('ray_cluster_healthy', False))
+    head_ray_needs_restart = bool(payload.get('head_ray_needs_restart', True))
+    skylet_started = bool(payload.get('skylet_started', False))
+    if not head_ray_needs_restart:
+        logger.debug(f'Ray cluster on head is up with port {ray_port}.')
+    return (ray_port, ray_cluster_healthy, head_ray_needs_restart,
+            skylet_started)
+
+
 @common.log_function_start_end
 @_auto_retry()
 @timeline.event
@@ -613,67 +934,6 @@ def start_skylet_on_head_node(
         cluster_info: common.ClusterInfo, ssh_credentials: Dict[str, Any],
         launched_resources: resources_lib.Resources) -> None:
     """Start skylet on the head node."""
-    # Avoid circular import.
-    # pylint: disable=import-outside-toplevel
-    from sky.utils import controller_utils
-
-    def _set_skypilot_env_var_cmd() -> str:
-        """Sets the skypilot environment variables on the remote machine."""
-        env_vars = {
-            k: str(v) for (k, v) in env_options.Options.all_options().items()
-        }
-        is_controller = controller_utils.Controllers.from_name(
-            cluster_name.display_name) is not None
-        is_kubernetes = cluster_info.provider_name == 'kubernetes'
-        if is_controller and is_kubernetes:
-            # For jobs/serve controller, we pass in the CPU and memory limits
-            # when starting the skylet to handle cases where these env vars
-            # are not set on the cluster's pod spec. The skylet will read
-            # these env vars when starting (ManagedJobEvent.start()) and write
-            # it to disk.
-            resources = launched_resources.assert_launchable()
-            vcpus, mem = resources.cloud.get_vcpus_mem_from_instance_type(
-                resources.instance_type)
-            if vcpus is not None:
-                env_vars['SKYPILOT_POD_CPU_CORE_LIMIT'] = str(vcpus)
-            if mem is not None:
-                env_vars['SKYPILOT_POD_MEMORY_GB_LIMIT'] = str(mem)
-
-        # Cluster placement, accelerator, and provenance context for
-        # skylet's heartbeat event (sky/skylet/events.py:
-        # UsageHeartbeatReportEvent). cloud / region / zone / instance_type
-        # / use_spot come from launched_resources directly — they reflect
-        # the actual placement and aren't on cluster_info. The user hash
-        # comes from the orchestrator process so the heartbeat carries
-        # the launching user, not whatever identity the head node would
-        # generate on its own.
-        env_vars['SKYPILOT_HEARTBEAT_NUM_NODES'] = str(
-            cluster_info.num_instances)
-        env_vars['SKYPILOT_HEARTBEAT_USER'] = common_utils.get_user_hash()
-        env_vars['SKYPILOT_HEARTBEAT_USE_SPOT'] = (
-            '1' if launched_resources.use_spot else '0')
-        if launched_resources.cloud is not None:
-            env_vars['SKYPILOT_HEARTBEAT_CLOUD'] = str(launched_resources.cloud)
-        if launched_resources.region is not None:
-            env_vars['SKYPILOT_HEARTBEAT_REGION'] = launched_resources.region
-        if launched_resources.zone is not None:
-            env_vars['SKYPILOT_HEARTBEAT_ZONE'] = launched_resources.zone
-        if launched_resources.instance_type is not None:
-            env_vars['SKYPILOT_HEARTBEAT_INSTANCE_TYPE'] = (
-                launched_resources.instance_type)
-        accelerators = launched_resources.accelerators or {}
-        if accelerators:
-            gpu_type, count = next(iter(accelerators.items()))
-            env_vars['SKYPILOT_HEARTBEAT_GPU_TYPE'] = str(gpu_type)
-            env_vars['SKYPILOT_HEARTBEAT_GPUS_PER_NODE'] = str(int(count))
-
-        # Quote values so shell metacharacters in any field (e.g. an
-        # exotic K8s context derived region/zone, a hyphenated GPU type,
-        # or a future env var that carries a path or sentence) cannot
-        # break the export. shlex.quote is a no-op on plain alphanumerics.
-        return '; '.join(
-            f'export {k}={shlex.quote(v)}' for k, v in env_vars.items())
-
     runners = provision.get_command_runners(cluster_info.provider_name,
                                             cluster_info, **ssh_credentials)
     head_runner = runners[0]
@@ -686,7 +946,8 @@ def start_skylet_on_head_node(
     # Set the skypilot environment variables, including the usage type, debug
     # info, other options, and cluster identity / accelerator context for
     # skylet's heartbeat event.
-    set_skypilot_env_var_cmd = _set_skypilot_env_var_cmd()
+    set_skypilot_env_var_cmd = _build_skylet_env_var_cmd(
+        cluster_name, cluster_info, launched_resources)
     returncode, stdout, stderr = head_runner.run(
         f'{set_usage_run_id_cmd}; {set_skypilot_env_var_cmd}; '
         f'{MAYBE_SKYLET_RESTART_CMD}',
