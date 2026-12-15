@@ -148,9 +148,11 @@ _RAY_HEAD_READY_FILE = '/tmp/ray_head_ready'
 _RUNTIME_SETUP_FAILED_FILE = '/tmp/runtime-setup.failed'
 
 # Skip invoking `ray stop` (a full Python + Ray CLI import taking ~2-3s on
-# 1 vCPU) on fresh containers where no raylet process is running.
+# 1 vCPU) on fresh containers where no raylet or gcs_server process is running.
+# Match /proc/[0-9]*/comm (not cmdline) so PID 1's own bash command line never
+# matches this guard string.
 _STOP_RAY_IF_RUNNING_CMD = (
-    'if grep -qa raylet /proc/[0-9]*/cmdline 2>/dev/null; then '
+    'if grep -qxE "raylet|gcs_server" /proc/[0-9]*/comm 2>/dev/null; then '
     f'{constants.SKY_RAY_CMD} stop; fi; ')
 
 _RAY_HEAD_WAIT_SCRIPT = """\
@@ -163,10 +165,11 @@ port = os.environ.get('SKYPILOT_RAY_PORT') or sys.argv[1]
 ray_cmd = sys.argv[2]
 addr = f'127.0.0.1:{port}'
 try:
-    from ray._private.gcs_utils import GcsClient
+    from ray._private import ray_constants
+    from ray._raylet import GcsClient
+    status_key = ray_constants.DEBUG_AUTOSCALING_STATUS.encode()
     client = GcsClient(address=addr)
-    while not client.internal_kv_get(
-            b'autoscaler_cluster_status', namespace=b'autoscaler'):
+    while not client.internal_kv_get(status_key, namespace=None):
         print('Waiting ray cluster to be initialized', flush=True)
         time.sleep(0.2)
     sys.exit(0)
@@ -234,7 +237,7 @@ while time.monotonic() < deadline:
         now = time.monotonic()
         if port_seen_at is None:
             port_seen_at = now
-        elif now - port_seen_at >= 5.0:
+        elif now - port_seen_at >= 15.0:
             # Compatibility fallback for pods without ready_marker.
             break
     time.sleep(0.1)
@@ -267,11 +270,13 @@ else:
     addr = f'127.0.0.1:{ray_port}'
     checked_via_gcs = False
     try:
-        from ray._private.gcs_utils import GcsClient
+        from ray._private import ray_constants
         from ray._private.state import GlobalStateAccessor
+        from ray._raylet import GcsClient
         from ray._raylet import GcsClientOptions
         from ray.core.generated.gcs_pb2 import GcsNodeInfo
 
+        status_key = ray_constants.DEBUG_AUTOSCALING_STATUS.encode()
         opts = GcsClientOptions.from_gcs_address(addr)
         accessor = GlobalStateAccessor(opts)
         accessor.connect()
@@ -285,9 +290,7 @@ else:
                 if info.state == GcsNodeInfo.ALIVE:
                     alive += 1
             has_status = bool(
-                gcs_client.internal_kv_get(
-                    b'autoscaler_cluster_status', namespace=b'autoscaler'
-                )
+                gcs_client.internal_kv_get(status_key, namespace=None)
             )
             if alive >= 1:
                 head_needs_restart = False
