@@ -409,7 +409,7 @@ class _SetupFakeRunner:
         return self.handler(len(self.calls), cmd, kwargs)
 
 
-def _setup_setup_cluster_info() -> common.ClusterInfo:
+def _setup_cluster_info() -> common.ClusterInfo:
     return common.ClusterInfo(
         instances={
             'head-0': [
