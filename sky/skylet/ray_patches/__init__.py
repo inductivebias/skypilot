@@ -24,6 +24,7 @@ Example workflow:
   >> # Inspect command_runner.py.patch.
   >> # Edit this file to include command_runner.py.patch.
 """
+import hashlib
 import os
 import subprocess
 
@@ -32,6 +33,34 @@ from sky.skylet import constants
 
 def _to_absolute(pwd_file):
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), pwd_file)
+
+
+_PATCH_FILES = (
+    'log_monitor.py.patch',
+    'worker.py.patch',
+    'cli.py.patch',
+    'autoscaler.py.patch',
+    'command_runner.py.patch',
+    'resource_demand_scheduler.py.patch',
+    'updater.py.patch',
+)
+
+
+def _compute_patches_digest() -> str:
+    hasher = hashlib.sha256()
+    hasher.update(constants.SKY_REMOTE_RAY_VERSION.encode('utf-8'))
+    for name in _PATCH_FILES:
+        hasher.update(name.encode('utf-8'))
+        with open(_to_absolute(name), 'rb') as f:
+            hasher.update(f.read())
+    return hasher.hexdigest()
+
+
+def _patch_stamp_path(ray_dir: str) -> str:
+    return os.path.join(
+        ray_dir,
+        f'.skypilot_ray_patches_v{constants.SKY_REMOTE_RAY_VERSION}.sha256',
+    )
 
 
 def _run_patch(target_file,
@@ -71,25 +100,45 @@ def patch() -> None:
     # Patch the buggy ray files. This should only be called
     # from an isolated python process, because once imported
     # the python module would persist in the memory.
+    import ray  # pylint: disable=import-outside-toplevel
 
-    from ray._private import log_monitor
-    _run_patch(log_monitor.__file__, _to_absolute('log_monitor.py.patch'))
+    ray_dir = os.path.dirname(os.path.abspath(ray.__file__))
+    stamp_path = _patch_stamp_path(ray_dir)
+    expected_digest = _compute_patches_digest()
+    targets = (
+        ('ray/_private/log_monitor.py', 'log_monitor.py.patch'),
+        ('ray/_private/worker.py', 'worker.py.patch'),
+        ('ray/dashboard/modules/job/cli.py', 'cli.py.patch'),
+        ('ray/autoscaler/_private/autoscaler.py', 'autoscaler.py.patch'),
+        ('ray/autoscaler/_private/command_runner.py',
+         'command_runner.py.patch'),
+        ('ray/autoscaler/_private/resource_demand_scheduler.py',
+         'resource_demand_scheduler.py.patch'),
+        ('ray/autoscaler/_private/updater.py', 'updater.py.patch'),
+    )
+    site_packages = os.path.dirname(ray_dir)
+    resolved = [
+        (os.path.join(site_packages, rel_path), _to_absolute(patch_name))
+        for rel_path, patch_name in targets
+    ]
+    version = constants.SKY_REMOTE_RAY_VERSION
+    try:
+        if os.path.isfile(stamp_path):
+            with open(stamp_path, 'r', encoding='utf-8') as f:
+                if f.read().strip() == expected_digest and all(
+                        os.path.isfile(f'{target}-v{version}.orig')
+                        for target, _ in resolved):
+                    return
+    except OSError:
+        pass
 
-    from ray._private import worker
-    _run_patch(worker.__file__, _to_absolute('worker.py.patch'))
+    for target_file, patch_file in resolved:
+        _run_patch(target_file, patch_file)
 
-    from ray.dashboard.modules.job import cli
-    _run_patch(cli.__file__, _to_absolute('cli.py.patch'))
-
-    from ray.autoscaler._private import autoscaler
-    _run_patch(autoscaler.__file__, _to_absolute('autoscaler.py.patch'))
-
-    from ray.autoscaler._private import command_runner
-    _run_patch(command_runner.__file__, _to_absolute('command_runner.py.patch'))
-
-    from ray.autoscaler._private import resource_demand_scheduler
-    _run_patch(resource_demand_scheduler.__file__,
-               _to_absolute('resource_demand_scheduler.py.patch'))
-
-    from ray.autoscaler._private import updater
-    _run_patch(updater.__file__, _to_absolute('updater.py.patch'))
+    try:
+        tmp_path = f'{stamp_path}.{os.getpid()}.tmp'
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            f.write(expected_digest)
+        os.replace(tmp_path, stamp_path)
+    except OSError:
+        pass

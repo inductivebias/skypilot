@@ -653,6 +653,8 @@ def _post_provision_setup(
         ray_port = constants.SKY_REMOTE_RAY_PORT
         head_ray_needs_restart = True
         ray_cluster_healthy = False
+        skylet_started = False
+        logging_agent = logs.get_logging_agent()
         if (launched_resources.cloud is not None and
                 not launched_resources.cloud.uses_ray()):
             skip_ray_setup = True
@@ -663,24 +665,18 @@ def _post_provision_setup(
             (ray_port, ray_cluster_healthy,
              head_ray_needs_restart) = check_ray_port_and_cluster_healthy()
         elif cloud_name.lower() in provision_constants.K8S_BASED_CLOUDS:
-            timeout = 90  # 1.5-min maximum timeout
-            start = time.time()
-            while True:
-                # Wait until Ray cluster is ready
-                (ray_port, ray_cluster_healthy,
-                 head_ray_needs_restart) = check_ray_port_and_cluster_healthy()
-                if ray_cluster_healthy:
-                    logger.debug('Ray cluster is ready. Skip head and worker '
-                                 'node ray cluster setup.')
-                    break
-                if time.time() - start > timeout:
-                    # In most cases, the ray cluster will be ready after a few
-                    # seconds. Trigger ray start on head or worker nodes to be
-                    # safe, if the ray cluster is not ready after timeout.
-                    break
-                logger.debug('Ray cluster is not ready yet, waiting for the '
-                             'async setup to complete...')
-                time.sleep(1)
+            (ray_port, ray_cluster_healthy, head_ray_needs_restart,
+             skylet_started) = instance_setup.wait_for_k8s_ray_ready(
+                 head_runner=head_runner,
+                 cluster_name=cluster_name,
+                 cluster_info=cluster_info,
+                 launched_resources=launched_resources,
+                 timeout_s=90,
+                 fuse_skylet=logging_agent is None,
+             )
+            if ray_cluster_healthy:
+                logger.debug('Ray cluster is ready. Skip head and worker '
+                             'node ray cluster setup.')
 
         if skip_ray_setup:
             logger.debug('Skip Ray cluster setup on the head node.')
@@ -725,7 +721,6 @@ def _post_provision_setup(
             logger.debug('Ray cluster is ready. Skip starting ray cluster on '
                          'worker nodes.')
 
-        logging_agent = logs.get_logging_agent()
         if logging_agent:
             status.update(
                 ux_utils.spinner_message('Setting up logging agent',
@@ -735,9 +730,13 @@ def _post_provision_setup(
                                                     cluster_info,
                                                     ssh_credentials)
 
-        instance_setup.start_skylet_on_head_node(cluster_name, cluster_info,
-                                                 ssh_credentials,
-                                                 launched_resources)
+        if skylet_started:
+            logger.debug('Skylet already started during K8s Ray readiness '
+                         'check; skipping duplicate start_skylet_on_head_node.')
+        else:
+            instance_setup.start_skylet_on_head_node(cluster_name, cluster_info,
+                                                     ssh_credentials,
+                                                     launched_resources)
 
     logger.info(
         ux_utils.finishing_message(f'Cluster launched: {cluster_name}.',
