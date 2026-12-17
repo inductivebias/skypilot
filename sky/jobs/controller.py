@@ -270,6 +270,10 @@ class JobController:
         task_id: Optional[int],
         handle: Optional['cloud_vm_ray_backend.CloudVmRayResourceHandle'],
         job_id_on_pool_cluster: Optional[int],
+        # FL START: OOM cleanup can retain the surviving head's aggregate log.
+        *,
+        head_only: bool = False,
+        # FL END: OOM cleanup can retain the surviving head's aggregate log.
     ) -> None:
         """Downloads and streams the logs of the current job with given task ID.
 
@@ -310,7 +314,10 @@ class JobController:
                 managed_job_logs_dir,
                 job_ids=[str(job_id_on_pool_cluster)]
                 if job_id_on_pool_cluster is not None else None,
-                on_downloaded=_persist_local_log_file)
+                on_downloaded=_persist_local_log_file,
+                # FL START: keep ordinary downloads unchanged by default.
+                head_only=head_only)
+            # FL END: keep ordinary downloads unchanged by default.
         if log_file is None:
             logger.warning(
                 f'No log file was downloaded for job {self._job_id}, '
@@ -911,6 +918,14 @@ class JobController:
                     lambda: backend_utils.refresh_cluster_status_handle(
                         cluster_name,
                         force_refresh_statuses=set(status_lib.ClusterStatus)))
+                # FL START: unavailable OOM evidence must defer recovery.
+                oom_reason = None
+                if (self._pool is None and
+                        cluster_status != status_lib.ClusterStatus.UP):
+                    oom_reason = await asyncio.to_thread(
+                        managed_job_utils.get_cluster_oom_failure_reason,
+                        handle)
+                # FL END: unavailable OOM evidence must defer recovery.
             except exceptions.ClusterStatusFetchingError as e:
                 # The refresh kept failing after retries. Treat it as a
                 # transient condition and back off, reusing the transient
@@ -939,6 +954,36 @@ class JobController:
             external_failures: Optional[List[ExternalClusterFailure]] = None
             cluster_event_reason = None
             if cluster_status != status_lib.ClusterStatus.UP:
+                # FL START: fail confirmed workload OOM before recovery.
+                # A pod memory limit also kills the in-pod runtime. Losing
+                # that runtime is not proof of provider preemption. Automatic
+                # recovery cannot correct the requested memory; require an
+                # explicit resubmission after a confirmed workload OOM.
+                if oom_reason is not None:
+                    logger.error(oom_reason)
+                    await managed_job_state.set_failed_async(
+                        self._job_id,
+                        task_id,
+                        failure_type=managed_job_state.ManagedJobStatus.FAILED,
+                        failure_reason=oom_reason,
+                        callback_func=callback_func)
+                    # A surviving head or runtime plugin may still expose
+                    # logs. Preserve the terminal reason before log I/O.
+                    try:
+                        # The head's run.log aggregates all task output;
+                        # do not contact the dead worker during this copy.
+                        await asyncio.to_thread(self.download_log_and_stream,
+                                                task_id,
+                                                handle,
+                                                job_id_on_pool_cluster,
+                                                head_only=True)
+                    except Exception as e:  # pylint: disable=broad-except
+                        logger.warning(
+                            'Failed to download OOM job logs: '
+                            f'{common_utils.format_exception(e)}',
+                            exc_info=True)
+                    return False
+                # FL END: fail confirmed workload OOM before recovery.
                 # The cluster is (partially) preempted or failed. It can be
                 # down, INIT or STOPPED, based on the interruption behavior of
                 # the cloud. Spot recovery is needed (will be done later in the
@@ -1176,7 +1221,19 @@ class JobController:
                 cluster_event_reason=cluster_event_reason,
             )
 
-            recovered_time = await executor.recover()
+            # FL START: preserve setup failure on the task that was recovering.
+            try:
+                recovered_time = await executor.recover()
+            except exceptions.ClusterSetUpError as e:
+                await managed_job_state.set_failed_async(
+                    self._job_id,
+                    task_id,
+                    failure_type=managed_job_state.ManagedJobStatus.
+                    FAILED_SETUP,
+                    failure_reason=common_utils.format_exception(e),
+                    callback_func=callback_func)
+                return False
+            # FL END: preserve setup failure on the task that was recovering.
 
             # Update cluster_name for pools after recovery
             if self._pool is not None:
@@ -1511,6 +1568,22 @@ class JobController:
                 if launch_coros:
                     results = await asyncio.gather(*launch_coros,
                                                    return_exceptions=True)
+                    # FL START: keep each initial setup OOM on its own task.
+                    # The outer run() handler only knows the serial task ID.
+                    # Persist all setup failures before it cancels the group.
+                    setup_failed = False
+                    for launched_task_id, result in zip(tasks_to_launch,
+                                                        results):
+                        if isinstance(result, exceptions.ClusterSetUpError):
+                            await self._update_failed_task_state(
+                                launched_task_id,
+                                managed_job_state.ManagedJobStatus.FAILED_SETUP,
+                                common_utils.format_exception(result))
+                            setup_failed = True
+                    if setup_failed:
+                        await self._cleanup_job_group_clusters(cluster_names)
+                        return False
+                    # FL END: keep each initial setup OOM on its own task.
                     for result in results:
                         if isinstance(result, Exception):
                             raise result

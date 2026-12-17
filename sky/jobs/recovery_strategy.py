@@ -13,6 +13,7 @@ import typing
 from typing import Any, Callable, Coroutine, Dict, List, Optional, Set, Tuple
 
 from sky import backends
+from sky import clouds
 from sky import dag as dag_lib
 from sky import exceptions
 from sky import global_user_state
@@ -383,22 +384,65 @@ class StrategyExecutor:
         assert self.cluster_name is not None
         status = None
         job_checking_retry_cnt = 0
+        # FL START: preserve failed pods while their OOM evidence is unreadable.
+        observation_backoff = common_utils.Backoff(initial_backoff=1,
+                                                   max_backoff_factor=5)
+        # FL END: preserve failed pods while their OOM evidence is unreadable.
         while job_checking_retry_cnt < MAX_JOB_CHECKING_RETRY:
-            # Avoid the infinite loop, if any bug happens.
-            job_checking_retry_cnt += 1
+            # FL START: confirm startup OOM before permitting launch cleanup.
             try:
-                cluster_status, _ = (await asyncio.to_thread(
-                    backend_utils.refresh_cluster_status_handle,
-                    self.cluster_name,
-                    force_refresh_statuses=set(status_lib.ClusterStatus)))
+                try:
+                    cluster_status, handle = (await asyncio.to_thread(
+                        backend_utils.refresh_cluster_status_handle,
+                        self.cluster_name,
+                        force_refresh_statuses=set(status_lib.ClusterStatus)))
+                except Exception as e:  # pylint: disable=broad-except
+                    # Runtime exec can fail before refresh returns a status.
+                    # Exec may only report exit 137. Inspect dedicated pods
+                    # even when the exception does not name OOMKilled.
+                    if self.pool is None:
+                        handle = await asyncio.to_thread(
+                            global_user_state.get_handle_from_cluster_name,
+                            self.cluster_name)
+                        oom_reason = await asyncio.to_thread(
+                            managed_job_utils.get_cluster_oom_failure_reason,
+                            handle)
+                        if oom_reason is not None:
+                            raise exceptions.ClusterSetUpError(
+                                oom_reason) from e
+                    raise
+                if self.pool is None and cluster_status not in (
+                        status_lib.ClusterStatus.UP,
+                        status_lib.ClusterStatus.AUTOSTOPPING):
+                    oom_reason = await asyncio.to_thread(
+                        managed_job_utils.get_cluster_oom_failure_reason,
+                        handle)
+                    if oom_reason is not None:
+                        raise exceptions.ClusterSetUpError(oom_reason)
+            except exceptions.ClusterSetUpError:
+                raise
+            except exceptions.ClusterStatusFetchingError as e:
+                # Count actual start checks separately from unavailable
+                # observations. Keep this attempt with capped backoff and no
+                # total outage deadline; cancellation can interrupt the wait.
+                # Resume normal failure/recovery once provider reads work.
+                delay = observation_backoff.current_backoff()
+                logger.warning('Cannot determine startup failure; keeping the '
+                               'current workload and retrying observation in '
+                               f'{delay:.1f} seconds: {e}')
+                await asyncio.sleep(delay)
+                continue
             except Exception as e:  # pylint: disable=broad-except
                 # If any unexpected error happens, retry the job checking
                 # loop.
                 # TODO(zhwu): log the unexpected error to usage collection
                 # for future debugging.
+                job_checking_retry_cnt += 1
                 logger.info(f'Unexpected exception: {e}\nFailed to get the '
                             'refresh the cluster status. Retrying.')
                 continue
+            job_checking_retry_cnt += 1
+            # FL END: confirm startup OOM before permitting launch cleanup.
             if cluster_status not in (status_lib.ClusterStatus.UP,
                                       status_lib.ClusterStatus.AUTOSTOPPING):
                 # The cluster can be preempted before the job is
@@ -552,6 +596,40 @@ class StrategyExecutor:
             else:
                 await self._cancel_request(request_id)
             raise
+
+    # FL START: preserve launch evidence until workload OOM can be classified.
+    async def _get_launch_oom_reason(self, error: Exception,
+                                     raise_on_failure: bool) -> Optional[str]:
+        """Read dedicated-pod evidence before cleanup can erase it.
+
+        Shared replicas cannot identify the responsible job. Keep the existing
+        initial-launch text policy when no Kubernetes handle or cluster
+        identity remains after failover cleanup.
+        Provider outages wait with capped backoff and remain cancellable.
+        """
+        if self.pool is not None:
+            return None
+        handle = await asyncio.to_thread(
+            global_user_state.get_handle_from_cluster_name, self.cluster_name)
+        if (handle is None or not handle.cluster_yaml or
+                not handle.cluster_name_on_cloud or
+                handle.launched_resources is None or not isinstance(
+                    handle.launched_resources.cloud, clouds.Kubernetes)):
+            return str(
+                error) if raise_on_failure and _is_oom_failure(error) else None
+        backoff = common_utils.Backoff(initial_backoff=1, max_backoff_factor=5)
+        while True:
+            try:
+                return await asyncio.to_thread(
+                    managed_job_utils.get_cluster_oom_failure_reason, handle)
+            except exceptions.ClusterStatusFetchingError as read_error:
+                delay = backoff.current_backoff()
+                logger.warning('Cannot determine launch failure; keeping the '
+                               'current workload and retrying observation in '
+                               f'{delay:.1f} seconds: {read_error}')
+                await asyncio.sleep(delay)
+
+    # FL END: preserve launch evidence until workload OOM can be classified.
 
     async def _launch(self,
                       max_retry: Optional[int] = 3,
@@ -777,19 +855,20 @@ class StrategyExecutor:
                         logger.info('Failed to launch a cluster with error: '
                                     f'{common_utils.format_exception(e)})')
                     except Exception as e:  # pylint: disable=broad-except
-                        # A pod OOM during cluster/runtime setup is
-                        # deterministic (e.g. the requested memory is too
-                        # low) -- retrying just OOMs again. Fail fast with a
-                        # terminal error carrying the OOM reason instead of
-                        # looping forever in the launch-retry path below. Other
-                        # failures fall through and are recovered below.
-                        if raise_on_failure and _is_oom_failure(e):
+                        # FL START: confirm workload OOM before cleanup.
+                        # Exception text can describe a sidecar or omit an
+                        # in-flight exec OOM. Shared pool pods cannot identify
+                        # which job caused the failure.
+                        oom_reason = await self._get_launch_oom_reason(
+                            e, raise_on_failure)
+                        if oom_reason is not None:
                             logger.error(
                                 'Cluster setup failed due to out-of-memory: '
-                                f'{common_utils.format_exception(e)}')
+                                f'{oom_reason}')
                             with ux_utils.print_exception_no_traceback():
                                 raise exceptions.ClusterSetUpError(
-                                    str(e)) from e
+                                    oom_reason) from e
+                        # FL END: confirm workload OOM before cleanup.
                         logger.info('Failed to launch a cluster with error: '
                                     f'{common_utils.format_exception(e)})')
                         unexpected_failure_reason = (

@@ -9,12 +9,15 @@ Also tests the cancelled job log download feature in ControllerManager
 and file mount cleanup in task_cleanup().
 """
 import asyncio
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
+import sqlalchemy
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from sky import backends
 from sky import clouds
@@ -26,7 +29,9 @@ from sky.jobs.controller import ControllerManager
 from sky.jobs.controller import JobController
 from sky.provision import common as provision_common
 from sky.skylet import job_lib
+from sky.skylet import log_lib
 from sky.utils import common
+from sky.utils import message_utils
 from sky.utils import status_lib
 
 
@@ -1177,6 +1182,268 @@ class TestUserJobStatusClassification:
         controller._get_cluster_job_exit_codes = AsyncMock(return_value=[])
         controller._cleanup_cluster = AsyncMock()
         return controller
+
+    # FL START: workload OOM must bypass all automatic recovery.
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('log_error', [False, True])
+    async def test_worker_oom_persists_failure_before_best_effort_logs(
+            self, workload_pods, log_error):
+        controller = self._make_controller()
+        workload_pods.set_pods(healthy_head=True)
+        task = MagicMock(name='test-task')
+        task.num_nodes = 2
+        executor = MagicMock()
+        executor.recover = AsyncMock(side_effect=AssertionError(
+            'OOM must not enter infrastructure recovery'))
+        executor.max_restarts_on_errors = 100
+        executor.should_restart_on_failure.return_value = True
+
+        with patch('asyncio.sleep', new=AsyncMock()), \
+             patch('sky.backends.backend_utils.async_check_network_connection',
+                   new=AsyncMock()), \
+             patch('sky.jobs.utils.get_job_status',
+                   new=AsyncMock(return_value=(job_lib.JobStatus.RUNNING, None))), \
+             patch('sky.backends.backend_utils.refresh_cluster_status_handle',
+                   return_value=(status_lib.ClusterStatus.INIT,
+                                 workload_pods.handle)), \
+             patch('sky.jobs.state.set_failed_async',
+                   new=AsyncMock()) as set_failed, \
+             patch('sky.jobs.state.set_recovering_async',
+                   new=AsyncMock()) as set_recovering:
+
+            def download(*args, **kwargs):
+                # Log I/O must observe the failure already persisted.
+                set_failed.assert_awaited_once()
+                if log_error:
+                    raise RuntimeError('log transport unavailable')
+
+            controller.download_log_and_stream.side_effect = download
+            succeeded = await controller._monitor_one_task(
+                task_id=0,
+                task=task,
+                cluster_name='test-cluster',
+                executor=executor,
+                callback_func=MagicMock())
+
+        assert succeeded is False
+        assert set_failed.call_args.kwargs['failure_type'] == (
+            managed_job_state.ManagedJobStatus.FAILED)
+        assert 'OOMKilled' in set_failed.call_args.kwargs['failure_reason']
+        executor.recover.assert_not_awaited()
+        executor.should_restart_on_failure.assert_not_called()
+        set_recovering.assert_not_awaited()
+        controller.download_log_and_stream.assert_called_once_with(
+            0, workload_pods.handle, None, head_only=True)
+        controller._cleanup_cluster.assert_not_awaited()
+
+    # FL END: workload OOM must bypass all automatic recovery.
+
+    # FL START: preserve aggregate logs without contacting the dead worker.
+    def test_oom_log_copy_reads_only_the_surviving_head(self, tmp_path):
+        controller = self._make_controller()
+        controller._backend = backends.CloudVmRayBackend()
+        handle = MagicMock()
+        handle.cluster_name = 'oom-cluster'
+        handle.is_grpc_enabled_with_flag = False
+        head, worker = MagicMock(), MagicMock()
+        worker.rsync_driver.side_effect = RuntimeError('worker is OOMKilled')
+        handle.get_command_runners.return_value = [head, worker]
+
+        def copy_head_log(**kwargs):
+            Path(kwargs['target'],
+                 'run.log').write_text(log_lib.LOG_FILE_START_STREAMING_AT +
+                                       '\nHEAD_LOG_SURVIVED\n')
+
+        head.rsync_driver.side_effect = copy_head_log
+        payload = message_utils.encode_payload({'1': 'test-job-log'})
+        with patch.object(controller._backend, 'run_on_head',
+                          return_value=(0, payload, '')), \
+             patch('sky.jobs.controller.constants.SKY_LOGS_DIRECTORY',
+                   str(tmp_path)), \
+             patch('sky.jobs.runtime.is_registered', return_value=False), \
+             patch('sky.jobs.state.set_local_log_file') as persist:
+            JobController.download_log_and_stream(controller,
+                                                  0,
+                                                  handle,
+                                                  None,
+                                                  head_only=True)
+
+        head.rsync_driver.assert_called_once()
+        worker.rsync_driver.assert_not_called()
+        persist.assert_called_once()
+        assert 'HEAD_LOG_SURVIVED' in Path(
+            persist.call_args.args[2]).read_text()
+
+    # FL END: preserve aggregate logs without contacting the dead worker.
+
+    # FL START: unreadable pod evidence cannot authorize recovery.
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('pool,reason,outages', [
+        (None, 'OOMKilled', 6),
+        (None, 'Error', 6),
+        ('shared-pool', 'OOMKilled', 0),
+    ])
+    async def test_recovery_requires_owned_readable_oom_evidence(
+            self, workload_pods, pool, reason, outages):
+        controller = self._make_controller()
+        controller._pool = pool
+        workload_pods.set_pods(reason=reason, previous=pool is not None)
+        readable_pods = workload_pods.api.list_namespaced_pod.return_value
+        workload_pods.handle.launched_resources.\
+            need_cleanup_after_preemption_or_failure = lambda: False
+        task = MagicMock()
+        task.num_nodes = 1
+        executor = MagicMock()
+        executor.recover = AsyncMock(
+            side_effect=RuntimeError('recovery reached'))
+
+        def read_pods(*args, **kwargs):
+            del args, kwargs
+            # These assertions include all failed reads and the first
+            # successful one: no mutation is allowed before evidence returns.
+            executor.recover.assert_not_awaited()
+            controller._cleanup_cluster.assert_not_awaited()
+            if workload_pods.api.list_namespaced_pod.call_count <= outages:
+                raise RuntimeError('503 unavailable')
+            return readable_pods
+
+        workload_pods.api.list_namespaced_pod.side_effect = read_pods
+        with patch('asyncio.sleep', new=AsyncMock()), \
+             patch('sky.backends.backend_utils.async_check_network_connection',
+                   new=AsyncMock()), \
+             patch('sky.jobs.utils.get_job_status',
+                   new=AsyncMock(return_value=(None, 'runtime unavailable'))), \
+             patch('sky.backends.backend_utils.refresh_cluster_status_handle',
+                   return_value=(status_lib.ClusterStatus.INIT,
+                                 workload_pods.handle)), \
+             patch('sky.jobs.state.set_failed_async',
+                   new=AsyncMock()) as set_failed, \
+             patch('sky.jobs.state.set_recovering_async',
+                   new=AsyncMock()) as set_recovering, \
+             patch('sky.jobs.utils.JOB_STATUS_FETCH_TOTAL_TIMEOUT_SECONDS', 0), \
+             patch('sky.global_user_state.get_cluster_events', return_value=[]), \
+             patch('sky.jobs.controller.ExternalFailureSource.is_registered',
+                   return_value=False), \
+             patch('sky.jobs.runtime.is_registered', return_value=False):
+            if reason == 'OOMKilled' and pool is None:
+                assert await controller._monitor_one_task(
+                    0,
+                    task,
+                    'test-cluster',
+                    executor,
+                    callback_func=MagicMock()) is False
+            else:
+                with pytest.raises(RuntimeError, match='recovery reached'):
+                    await controller._monitor_one_task(
+                        0,
+                        task,
+                        'test-cluster',
+                        executor,
+                        callback_func=MagicMock())
+
+        assert workload_pods.api.list_namespaced_pod.call_count == (
+            outages + 1 if pool is None else 0)
+        if reason == 'OOMKilled' and pool is None:
+            assert 'OOMKilled' in set_failed.call_args.kwargs['failure_reason']
+            executor.recover.assert_not_awaited()
+            set_recovering.assert_not_awaited()
+        else:
+            set_failed.assert_not_awaited()
+            set_recovering.assert_awaited_once()
+            executor.recover.assert_awaited_once()
+
+    # FL END: unreadable pod evidence cannot authorize recovery.
+
+    # FL START: group finalization must retain the actual failing task.
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('initial_launch', [False, True])
+    async def test_group_setup_oom_keeps_task_identity_and_terminal_reason(
+            self, monkeypatch, workload_pods, initial_launch):
+        controller = self._make_controller()
+        tasks = [MagicMock(), MagicMock()]
+        for index, task in enumerate(tasks):
+            task.name = f'task-{index}'
+            task.envs = {}
+            task.num_nodes = 1
+        controller._dag = MagicMock()
+        controller._dag.tasks = tasks
+        controller._dag.name = 'oom-group'
+        controller._dag.primary_tasks = []
+        controller._dag.is_job_group.return_value = True
+        controller._cleanup_job_group_clusters = AsyncMock()
+        executor = MagicMock()
+        executor.monitor_task = AsyncMock(return_value=None)
+        executor.launch = AsyncMock(side_effect=[
+            1.0, exceptions.ClusterSetUpError('task-1 workload OOMKilled')
+        ])
+        executor.recover = AsyncMock(side_effect=exceptions.ClusterSetUpError(
+            'task-1 workload OOMKilled'))
+        callback = AsyncMock()
+
+        async def prepare(task, task_id, *args, set_starting):
+            if set_starting:
+                await managed_job_state.set_starting_async(
+                    1, task_id, 'test-launch', 1.0, 'test-resources', {},
+                    callback)
+            return task.name, executor
+
+        controller._prepare_job_group_task_for_launch = prepare
+        workload_pods.handle.launched_resources.\
+            need_cleanup_after_preemption_or_failure = lambda: False
+        engine = create_async_engine('sqlite+aiosqlite://')
+        status = managed_job_state.ManagedJobStatus
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(managed_job_state.spot_table.create)
+                await connection.execute(
+                    managed_job_state.spot_table.insert(), [
+                        dict(spot_job_id=1,
+                             task_id=0,
+                             status=(status.PENDING if initial_launch else
+                                     status.SUCCEEDED).value,
+                             end_at=None if initial_launch else 1.0,
+                             start_at=1.0,
+                             last_recovered_at=1.0),
+                        dict(spot_job_id=1,
+                             task_id=1,
+                             status=(status.PENDING if initial_launch else
+                                     status.RUNNING).value,
+                             end_at=None,
+                             start_at=1.0,
+                             last_recovered_at=1.0),
+                    ])
+            monkeypatch.setattr(managed_job_state._db_manager,
+                                'get_async_engine',
+                                AsyncMock(return_value=engine))
+            with patch('asyncio.sleep', new=AsyncMock()), \
+                 patch('sky.backends.backend_utils.async_check_network_connection', new=AsyncMock()), \
+                 patch('sky.jobs.utils.get_job_status', new=AsyncMock(return_value=(None, None))), \
+                 patch('sky.backends.backend_utils.refresh_cluster_status_handle',
+                       return_value=(status_lib.ClusterStatus.INIT, workload_pods.handle)), \
+                 patch('sky.global_user_state.get_handle_from_cluster_name', return_value=None), \
+                 patch('sky.global_user_state.get_cluster_events', return_value=[]), \
+                 patch('sky.jobs.controller.ExternalFailureSource.is_registered', return_value=False), \
+                 patch('sky.jobs.runtime.is_registered', return_value=False), \
+                 patch('sky.jobs.utils.event_callback_func', return_value=callback), \
+                 patch('sky.jobs.state.add_job_event_async', new=AsyncMock()):
+                await controller.run()
+            async with engine.connect() as connection:
+                rows = (await connection.execute(
+                    sqlalchemy.select(
+                        managed_job_state.spot_table.c.status,
+                        managed_job_state.spot_table.c.failure_reason,
+                        managed_job_state.spot_table.c.end_at,
+                    ).order_by(managed_job_state.spot_table.c.task_id))).all()
+            assert rows[1].status == status.FAILED_SETUP.value
+            assert 'task-1 workload OOMKilled' in rows[1].failure_reason
+            assert rows[1].end_at is not None
+            assert rows[0].status == (status.CANCELLED if initial_launch else
+                                      status.SUCCEEDED).value
+            assert rows[0].failure_reason is None
+        finally:
+            await engine.dispose()
+
+    # FL END: group finalization must retain the actual failing task.
 
     async def _run_until_terminal(self, controller, worker_job_status):
         """Drive _monitor_one_task through one iteration for a terminal

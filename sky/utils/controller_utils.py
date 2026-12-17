@@ -471,7 +471,11 @@ def download_and_stream_job_log(
         handle: 'cloud_vm_ray_backend.CloudVmRayResourceHandle',
         local_dir: str,
         job_ids: Optional[List[str]] = None,
-        on_downloaded: Optional[Callable[[str], None]] = None) -> Optional[str]:
+        on_downloaded: Optional[Callable[[str], None]] = None,
+        # FL START: reuse the backend's head-only copy after worker OOM.
+        *,
+        head_only: bool = False) -> Optional[str]:
+    # FL END: reuse the backend's head-only copy after worker OOM.
     """Downloads and streams the latest job log.
 
     This function is only used by jobs controller and sky serve controller.
@@ -498,7 +502,10 @@ def download_and_stream_job_log(
             # on the existing cluster, which leads to a larger job_id. Those
             # job_ids all represent the same logical managed job.
             job_ids=job_ids,
-            local_dir=local_dir)
+            local_dir=local_dir,
+            # FL START: the surviving head owns the aggregated run.log.
+            head_only=head_only)
+        # FL END: the surviving head owns the aggregated run.log.
     except Exception as e:  # pylint: disable=broad-except
         # We want to avoid crashing the controller. sync_down_logs() is pretty
         # complicated and could crash in various places (creating remote
