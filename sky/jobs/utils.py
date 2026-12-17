@@ -31,12 +31,14 @@ import colorama
 import filelock
 
 from sky import backends
+from sky import clouds
 from sky import exceptions
 from sky import global_user_state
 from sky import resources as resources_lib
 from sky import sky_logging
 from sky import skypilot_config
 from sky.adaptors import common as adaptors_common
+from sky.adaptors import kubernetes
 from sky.backends import backend_utils
 from sky.backends import cloud_vm_ray_backend
 from sky.dag import DagExecution
@@ -45,6 +47,8 @@ from sky.jobs import constants as managed_job_constants
 from sky.jobs import runtime as managed_job_runtime
 from sky.jobs import scheduler
 from sky.jobs import state as managed_job_state
+from sky.provision import constants as provision_constants
+from sky.provision.kubernetes import constants as kubernetes_constants
 from sky.provision.kubernetes import utils as kubernetes_utils
 from sky.schemas.api import responses
 from sky.skylet import constants
@@ -794,6 +798,60 @@ def update_managed_jobs_statuses(job_id: Optional[int] = None):
             override_terminal=True)
 
         scheduler.job_done(job_id, idempotent=True)
+
+
+# FL START: confirm workload OOM from current Kubernetes pod evidence.
+def get_cluster_oom_failure_reason(
+    handle: Optional['backends.CloudVmRayResourceHandle'],) -> Optional[str]:
+    """Return a current workload pod's confirmed OOM, including SSH pools.
+
+    Called only on failed startup or before recovery. Read current cluster
+    pods instead of historical events: an old cluster incarnation's OOM must
+    not fail a replacement. Missing pods and exit 137 without Kubernetes'
+    OOMKilled reason are not proof of OOM. An unavailable observation raises
+    ClusterStatusFetchingError so callers defer recovery instead of deleting
+    a failed pod before its termination reason can be read.
+    """
+    # Failover cleanup can keep the handle after clearing its cluster config.
+    # There is no pod identity to inspect, so do not wait for provider recovery.
+    if (handle is None or not handle.cluster_yaml or
+            not handle.cluster_name_on_cloud or
+            handle.launched_resources is None or
+            not isinstance(handle.launched_resources.cloud, clouds.Kubernetes)):
+        return None
+    # Local config errors cannot be repaired by retrying the Kubernetes API.
+    config = global_user_state.get_cluster_yaml_dict(handle.cluster_yaml)
+    provider = config['provider']
+    context = kubernetes_utils.get_context_from_config(provider)
+    namespace = (provider.get('namespace') or
+                 kubernetes_utils.get_namespace_from_config(provider))
+    try:
+        pods = kubernetes.core_api(context).list_namespaced_pod(
+            namespace,
+            label_selector=(f'{provision_constants.TAG_SKYPILOT_CLUSTER_NAME}='
+                            f'{handle.cluster_name_on_cloud}'),
+            _request_timeout=kubernetes.API_TIMEOUT)
+    except Exception as e:  # pylint: disable=broad-except
+        raise exceptions.ClusterStatusFetchingError(
+            f'Could not verify workload OOM: {e}') from e
+    for pod in pods.items:
+        if pod.status is None:
+            continue
+        for container in (pod.status.container_statuses or []):
+            if container.name != kubernetes_constants.RAY_NODE_CONTAINER_NAME:
+                continue
+            for state in (container.state, container.last_state):
+                terminated = state.terminated if state is not None else None
+                if (terminated is not None and
+                        terminated.reason == 'OOMKilled'):
+                    return (f'Workload pod {pod.metadata.name} was OOMKilled '
+                            f'(exit code {terminated.exit_code}). The job will '
+                            'not be restarted. Increase resources.memory or '
+                            'reduce workload memory usage before resubmitting.')
+    return None
+
+
+# FL END: confirm workload OOM from current Kubernetes pod evidence.
 
 
 def get_job_timestamp(backend: 'backends.CloudVmRayBackend', cluster_name: str,

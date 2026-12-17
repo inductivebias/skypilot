@@ -4,9 +4,85 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import pytest
 
+from sky import clouds
 from sky import exceptions
 from sky.jobs import state as managed_job_state
 from sky.jobs import utils as jobs_utils
+
+
+# FL START: classify only confirmed workload-container OOM.
+@pytest.mark.parametrize('cloud,previous', [
+    (clouds.Kubernetes, False),
+    (clouds.Kubernetes, True),
+    (clouds.SSH, False),
+])
+def test_cluster_oom_reason_current_or_previous_workload_termination(
+        workload_pods, previous, cloud):
+    workload_pods.handle.launched_resources.cloud = cloud()
+    workload_pods.set_pods(previous=previous)
+    reason = jobs_utils.get_cluster_oom_failure_reason(workload_pods.handle)
+    assert 'test-worker was OOMKilled' in reason
+    assert 'will not be restarted' in reason
+    workload_pods.api.list_namespaced_pod.assert_called_once_with(
+        'test-namespace',
+        label_selector='skypilot-cluster-name=test-cluster-provider-name',
+        _request_timeout=jobs_utils.kubernetes.API_TIMEOUT)
+
+
+@pytest.mark.parametrize('reason,container', [
+    ('Error', 'ray-node'),
+    ('OOMKilled', 'log-sidecar'),
+])
+def test_cluster_oom_reason_ignores_unconfirmed_or_other_container_failure(
+        workload_pods, reason, container):
+    workload_pods.set_pods(reason=reason, container=container)
+    assert jobs_utils.get_cluster_oom_failure_reason(
+        workload_pods.handle) is None
+
+
+def test_cluster_oom_reason_missing_pod_does_not_use_historical_failure(
+        workload_pods):
+    assert jobs_utils.get_cluster_oom_failure_reason(
+        workload_pods.handle) is None
+
+
+def test_cluster_oom_reason_provider_unavailable_is_not_oom(workload_pods):
+    workload_pods.api.list_namespaced_pod.side_effect = RuntimeError('503')
+    with pytest.raises(exceptions.ClusterStatusFetchingError, match='503'):
+        jobs_utils.get_cluster_oom_failure_reason(workload_pods.handle)
+
+
+def test_cluster_oom_reason_non_kubernetes_does_not_query_pods(workload_pods):
+    workload_pods.handle.launched_resources.cloud = clouds.AWS()
+    assert jobs_utils.get_cluster_oom_failure_reason(
+        workload_pods.handle) is None
+    assert jobs_utils.get_cluster_oom_failure_reason(None) is None
+    workload_pods.api.list_namespaced_pod.assert_not_called()
+
+
+@pytest.mark.parametrize('field', ['cluster_yaml', 'cluster_name_on_cloud'])
+def test_cluster_oom_reason_cleared_identity_does_not_query_pods(
+        workload_pods, field):
+    setattr(workload_pods.handle, field, None)
+    assert jobs_utils.get_cluster_oom_failure_reason(
+        workload_pods.handle) is None
+    jobs_utils.global_user_state.get_cluster_yaml_dict.assert_not_called()
+    workload_pods.api.list_namespaced_pod.assert_not_called()
+
+
+@pytest.mark.parametrize('error',
+                         [ValueError('invalid YAML'),
+                          KeyError('provider')])
+def test_cluster_oom_reason_local_config_error_is_not_provider_outage(
+        workload_pods, error):
+    jobs_utils.global_user_state.get_cluster_yaml_dict.side_effect = error
+    with pytest.raises(type(error)) as caught:
+        jobs_utils.get_cluster_oom_failure_reason(workload_pods.handle)
+    assert caught.value is error
+    workload_pods.api.list_namespaced_pod.assert_not_called()
+
+
+# FL END: classify only confirmed workload-container OOM.
 
 
 class TestClusterHandleNotRequired:
