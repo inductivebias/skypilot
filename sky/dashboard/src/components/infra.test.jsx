@@ -917,6 +917,84 @@ it('avoids duplicate job counts on single-pool contexts and 0-job queue lines', 
   expect(screen.queryByText('0 jobs')).not.toBeInTheDocument();
 });
 
+it('keeps Zero GPU for SSH zero-GPU pools and preserves unmapped context job totals', () => {
+  const sshContext = 'ssh-cpu-pool';
+  render(
+    <InfrastructureSection
+      title="SSH Node Pool"
+      isLoading={false}
+      isDataLoaded={true}
+      contexts={[sshContext]}
+      gpus={[]}
+      groupedPerContextGPUs={{ [sshContext]: [] }}
+      groupedPerNodeGPUs={{
+        [sshContext]: [
+          {
+            node_name: 'ssh-node-0',
+            cpu_count: 32,
+            cpu_free: 16,
+            memory_gb: 128,
+          },
+        ],
+      }}
+      handleContextClick={() => {}}
+      isSSH
+      isInitialLoad={false}
+    />
+  );
+
+  expect(screen.getByText('Zero GPU')).toBeInTheDocument();
+  expect(screen.queryByText(/vCPU free/)).not.toBeInTheDocument();
+});
+
+it('shows context job total on a single-pool context when node mapping is unavailable', () => {
+  const context = 'cks-prod-rno2a';
+  render(
+    <InfrastructureSection
+      title="Kubernetes"
+      isLoading={false}
+      isDataLoaded={true}
+      contexts={[context]}
+      gpus={[]}
+      groupedPerContextGPUs={{ [context]: [] }}
+      groupedPerNodeGPUs={{
+        [context]: [
+          {
+            node_name: 'g7354ac',
+            node_pool: '8xh100-reserve',
+            gpu_name: 'H100',
+            gpu_total: 8,
+            gpu_free: 0,
+            cpu_count: 128,
+            cpu_free: 64,
+            memory_gb: 1024,
+          },
+        ],
+      }}
+      handleContextClick={() => {}}
+      jobsData={{ [`kubernetes/${context}`]: { jobs: 5 } }}
+      demandByContext={{
+        [context]: {
+          autoscalingCapacity: [],
+          capacityIssues: [
+            {
+              nodePool: '8xh100-reserve',
+              reason: 'ProviderQueue',
+              message: 'Waiting',
+            },
+          ],
+        },
+      }}
+      isJobsDataLoading={false}
+      loadedContexts={new Set([context])}
+      isInitialLoad={false}
+    />
+  );
+
+  expect(screen.getByText('5 jobs')).toBeInTheDocument();
+  expect(screen.queryByText('0 jobs')).not.toBeInTheDocument();
+});
+
 describe('CPU pool capacity helpers', () => {
   it('infers vCPU count from standard and custom GCP machine types', () => {
     expect(inferVcpuPerNode({ instanceType: 'n2d-standard-96' })).toBe(96);
@@ -960,6 +1038,30 @@ describe('CPU pool capacity helpers', () => {
       cpu_not_ready: 96,
       cpu_min: 0,
       cpu_max: 384,
+    });
+  });
+
+  it('reports an all-cordoned CPU pool as 100% not ready instead of falling back', () => {
+    const summary = summarizeCpuPoolCapacity({
+      nodes: [
+        {
+          cpu_count: 96,
+          cpu_free: 96,
+          is_ready: true,
+          is_cordoned: true,
+          taints: [],
+        },
+      ],
+      autoscaling: { min_nodes: 0, max_nodes: 2 },
+    });
+
+    expect(summary).toEqual({
+      cpu_total: 96,
+      cpu_free: 0,
+      cpu_used: 0,
+      cpu_not_ready: 96,
+      cpu_min: 0,
+      cpu_max: 192,
     });
   });
 

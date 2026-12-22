@@ -409,7 +409,10 @@ export function summarizeCpuPoolCapacity(pool) {
     }
   });
 
-  if (nodes.length > 0 && (!hasCpuCount || !hasCpuFree)) {
+  if (
+    nodes.length > 0 &&
+    (!hasCpuCount || (!hasCpuFree && notReadyRaw === 0))
+  ) {
     return null;
   }
   if (nodes.length === 0 && (!autoscaling || !vcpuPerNode)) {
@@ -1448,12 +1451,13 @@ export function InfrastructureSection({
                   const poolCpuByName = new Map(
                     nodePools.map((pool) => [
                       pool,
-                      pool.typeAgg.length === 0
+                      !isSSH && !isSlurm && pool.typeAgg.length === 0
                         ? summarizeCpuPoolCapacity(pool)
                         : null,
                     ])
                   );
                   const poolJobCounts = new Map();
+                  let totalAssignedPoolJobs = 0;
                   nodePools.forEach((pool) => {
                     const ids = new Set();
                     if (jobIdsByNode) {
@@ -1464,6 +1468,7 @@ export function InfrastructureSection({
                       });
                     }
                     poolJobCounts.set(pool, ids.size);
+                    totalAssignedPoolJobs += ids.size;
                   });
                   const totalContextJobs = contextJobStats.jobs || 0;
                   const pendingContextJobs = contextJobStats.pendingJobs || 0;
@@ -1481,6 +1486,7 @@ export function InfrastructureSection({
                   const contextSummaryParts = [
                     totalContextJobs > 0 &&
                     (nodePools.length > 1 ||
+                      totalAssignedPoolJobs === 0 ||
                       pendingContextJobs > 0 ||
                       unassignedContextJobs > 0)
                       ? `${totalContextJobs} ${totalContextJobs === 1 ? 'job' : 'jobs'}`
@@ -1585,7 +1591,7 @@ export function InfrastructureSection({
                           <span className="text-gray-400">—</span>
                         ) : (
                           <div className="text-gray-500 tabular-nums whitespace-nowrap">
-                            {(poolJobs > 0 || !hasQueueActivity) && (
+                            {poolJobs > 0 && (
                               <div>
                                 {poolJobs} {poolJobs === 1 ? 'job' : 'jobs'}
                               </div>

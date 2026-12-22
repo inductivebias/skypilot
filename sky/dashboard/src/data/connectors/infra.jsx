@@ -951,13 +951,14 @@ export async function getContextJobs(jobs) {
           pendingJobSets[contextKey].add(jobKey);
         } else if (nodeNames.length === 0) {
           unassignedJobSets[contextKey].add(jobKey);
+        } else {
+          nodeNames.forEach((nodeName) => {
+            if (!nodeJobSets[contextKey][nodeName]) {
+              nodeJobSets[contextKey][nodeName] = new Set();
+            }
+            nodeJobSets[contextKey][nodeName].add(jobKey);
+          });
         }
-        nodeNames.forEach((nodeName) => {
-          if (!nodeJobSets[contextKey][nodeName]) {
-            nodeJobSets[contextKey][nodeName] = new Set();
-          }
-          nodeJobSets[contextKey][nodeName].add(jobKey);
-        });
       }
     });
 

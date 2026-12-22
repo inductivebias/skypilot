@@ -308,7 +308,7 @@ describe('getContextJobs', () => {
         cloud: 'Kubernetes',
         region: 'gke-cluster',
         status: 'PENDING',
-        node_names: '',
+        node_names: 'stale-node',
       },
       {
         id: 103,
