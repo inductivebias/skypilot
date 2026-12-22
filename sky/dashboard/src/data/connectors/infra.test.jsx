@@ -310,12 +310,20 @@ describe('getContextJobs', () => {
         status: 'PENDING',
         node_names: '',
       },
+      {
+        id: 103,
+        cloud: 'Kubernetes',
+        region: 'gke-cluster',
+        status: 'STARTING',
+        node_names: '',
+      },
     ]);
 
     expect(stats['kubernetes/gke-cluster']).toEqual({
       clusters: 0,
-      jobs: 3,
+      jobs: 4,
       pendingJobs: 1,
+      unassignedJobs: 1,
       jobIdsByNode: {
         'cpu-node-1': [101],
         'cpu-node-2': [101],

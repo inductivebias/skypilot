@@ -1357,10 +1357,10 @@ export function InfrastructureSection({
                       width, no header label. Collapses to nothing when no
                       plugin fills the slot. */}
                   <th className="w-0 p-0" aria-hidden="true" />
-                  {/* Fixed shares for the two anchor columns (Name 25%,
+                  {/* Fixed shares for the two anchor columns (Name 22%,
                       Utilization 20%); the compact data columns share the
                       rest. */}
-                  <th className="p-3 text-left font-medium text-gray-600 w-[25%]">
+                  <th className="p-3 text-left font-medium text-gray-600 w-[22%]">
                     Name
                   </th>
                   {!isSSH && !isSlurm && (
@@ -1372,7 +1372,7 @@ export function InfrastructureSection({
                     Nodes
                   </th>
                   {!isSSH && !isSlurm && (
-                    <th className="p-3 text-left font-medium text-gray-600 whitespace-nowrap min-w-[190px]">
+                    <th className="p-3 text-left font-medium text-gray-600 whitespace-nowrap">
                       Demand
                     </th>
                   )}
@@ -1453,7 +1453,6 @@ export function InfrastructureSection({
                         : null,
                     ])
                   );
-                  const assignedJobIds = new Set();
                   const poolJobCounts = new Map();
                   nodePools.forEach((pool) => {
                     const ids = new Set();
@@ -1461,7 +1460,6 @@ export function InfrastructureSection({
                       pool.nodes.forEach((node) => {
                         (jobIdsByNode[node.node_name] || []).forEach((id) => {
                           ids.add(id);
-                          assignedJobIds.add(id);
                         });
                       });
                     }
@@ -1469,9 +1467,8 @@ export function InfrastructureSection({
                   });
                   const totalContextJobs = contextJobStats.jobs || 0;
                   const pendingContextJobs = contextJobStats.pendingJobs || 0;
-                  const unassignedContextJobs = jobIdsByNode
-                    ? Math.max(0, totalContextJobs - assignedJobIds.size)
-                    : 0;
+                  const unassignedContextJobs =
+                    contextJobStats.unassignedJobs || 0;
                   const renderedPoolNames = new Set(
                     nodePools.map((pool) => pool.nodePool).filter(Boolean)
                   );
@@ -1481,6 +1478,25 @@ export function InfrastructureSection({
                     (issue) =>
                       !issue.nodePool || !renderedPoolNames.has(issue.nodePool)
                   );
+                  const contextSummaryParts = [
+                    totalContextJobs > 0 &&
+                    (nodePools.length > 1 ||
+                      pendingContextJobs > 0 ||
+                      unassignedContextJobs > 0)
+                      ? `${totalContextJobs} ${totalContextJobs === 1 ? 'job' : 'jobs'}`
+                      : null,
+                    pendingContextJobs > 0
+                      ? `${pendingContextJobs} pending`
+                      : null,
+                    unassignedContextJobs > 0
+                      ? `${unassignedContextJobs} unassigned`
+                      : null,
+                    (demand?.pendingPods || 0) > 0
+                      ? `${demand.pendingPods} pending ${
+                          demand.pendingPods === 1 ? 'pod' : 'pods'
+                        }`
+                      : null,
+                  ].filter(Boolean);
 
                   const getPoolResources = (pool) => {
                     const poolCpu = calculateAggregatedResource(
@@ -1504,7 +1520,10 @@ export function InfrastructureSection({
                     return (
                       <>
                         {!isSSH && !isSlurm && (
-                          <td className={sharedCellClass} rowSpan={rowSpan}>
+                          <td
+                            className={`${sharedCellClass} whitespace-nowrap`}
+                            rowSpan={rowSpan}
+                          >
                             {pool.nodePool ? (
                               <div>
                                 <div className="font-medium text-gray-700">
@@ -1566,9 +1585,11 @@ export function InfrastructureSection({
                           <span className="text-gray-400">—</span>
                         ) : (
                           <div className="text-gray-500 tabular-nums whitespace-nowrap">
-                            <div>
-                              {poolJobs} {poolJobs === 1 ? 'job' : 'jobs'}
-                            </div>
+                            {(poolJobs > 0 || !hasQueueActivity) && (
+                              <div>
+                                {poolJobs} {poolJobs === 1 ? 'job' : 'jobs'}
+                              </div>
+                            )}
                             {hasQueueActivity && (
                               <div className="text-[11px] text-gray-400">
                                 {poolQueued} queued · {poolProvisioning}{' '}
@@ -1647,11 +1668,13 @@ export function InfrastructureSection({
                             : undefined;
                         return (
                           <>
-                            <td className="p-3 text-gray-500">
+                            <td
+                              className={`${sharedCellClass} text-gray-500 whitespace-nowrap`}
+                            >
                               {pool.instanceType || '-'}
                             </td>
                             <td
-                              className="p-3 text-gray-500 tabular-nums whitespace-nowrap"
+                              className={`${sharedCellClass} text-gray-500 tabular-nums whitespace-nowrap`}
                               title={memoryTooltip}
                             >
                               <div
@@ -1676,7 +1699,7 @@ export function InfrastructureSection({
                                 </div>
                               )}
                             </td>
-                            <td className="p-3">
+                            <td className={sharedCellClass}>
                               <CleanUtilizationBar
                                 gpu={{
                                   gpu_total: cpuCap.cpu_total,
@@ -1685,7 +1708,9 @@ export function InfrastructureSection({
                                   gpu_max: cpuCap.cpu_max,
                                 }}
                                 unit="vCPU"
-                                className="w-full min-w-[140px]"
+                                className={`w-full min-w-[140px] ${
+                                  subRowCount > 1 ? 'mt-1' : ''
+                                }`}
                               />
                             </td>
                           </>
@@ -1693,10 +1718,12 @@ export function InfrastructureSection({
                       }
                       return (
                         <>
-                          <td className="p-3 text-gray-500">
+                          <td
+                            className={`${sharedCellClass} text-gray-500 whitespace-nowrap`}
+                          >
                             {pool.instanceType || '-'}
                           </td>
-                          <td className="p-3">
+                          <td className={sharedCellClass}>
                             {pool.autoscaling ? (
                               <NodeAutoscalingCapacity
                                 autoscaling={pool.autoscaling}
@@ -1705,11 +1732,13 @@ export function InfrastructureSection({
                               <span className="text-gray-400">Zero GPU</span>
                             )}
                           </td>
-                          <td className="p-3">
+                          <td className={sharedCellClass}>
                             {pool.autoscaling ? (
-                              <NodeAutoscalingBar
-                                autoscaling={pool.autoscaling}
-                              />
+                              <div className={subRowCount > 1 ? 'mt-1' : ''}>
+                                <NodeAutoscalingBar
+                                  autoscaling={pool.autoscaling}
+                                />
+                              </div>
                             ) : (
                               <span className="text-gray-400">-</span>
                             )}
@@ -1722,7 +1751,7 @@ export function InfrastructureSection({
                     ).filter((qty) => qty !== undefined && qty !== null);
                     return (
                       <>
-                        <td className="p-3">
+                        <td className={`${sharedCellClass} whitespace-nowrap`}>
                           <NonCapitalizedTooltip
                             content={
                               requestable.length > 0
@@ -1736,7 +1765,9 @@ export function InfrastructureSection({
                             </span>
                           </NonCapitalizedTooltip>
                         </td>
-                        <td className="p-3 text-gray-500 tabular-nums whitespace-nowrap">
+                        <td
+                          className={`${sharedCellClass} text-gray-500 tabular-nums whitespace-nowrap`}
+                        >
                           <div>
                             <span
                               className={`font-semibold ${
@@ -1758,10 +1789,12 @@ export function InfrastructureSection({
                               </div>
                             )}
                         </td>
-                        <td className="p-3">
+                        <td className={sharedCellClass}>
                           <CleanUtilizationBar
                             gpu={typeEntry}
-                            className="w-full min-w-[140px]"
+                            className={`w-full min-w-[140px] ${
+                              subRowCount > 1 ? 'mt-1' : ''
+                            }`}
                           />
                         </td>
                       </>
@@ -1835,26 +1868,12 @@ export function InfrastructureSection({
                           {hasNamedPools &&
                             hasNodeData &&
                             !isJobsDataLoading &&
-                            (totalContextJobs > 0 ||
-                              (demand?.pendingPods || 0) > 0 ||
+                            (contextSummaryParts.length > 0 ||
                               unattributedIssues.length > 0) && (
                               <div className="text-xs text-gray-500 mt-1 tabular-nums">
-                                <div>
-                                  {totalContextJobs}{' '}
-                                  {totalContextJobs === 1 ? 'job' : 'jobs'}
-                                  {pendingContextJobs > 0
-                                    ? ` · ${pendingContextJobs} pending`
-                                    : unassignedContextJobs > 0
-                                      ? ` · ${unassignedContextJobs} unassigned`
-                                      : ''}
-                                  {(demand?.pendingPods || 0) > 0
-                                    ? ` · ${demand.pendingPods} pending ${
-                                        demand.pendingPods === 1
-                                          ? 'pod'
-                                          : 'pods'
-                                      }`
-                                    : ''}
-                                </div>
+                                {contextSummaryParts.length > 0 && (
+                                  <div>{contextSummaryParts.join(' · ')}</div>
+                                )}
                                 {unattributedIssues.length > 0 && (
                                   <KubernetesCapacityIssue
                                     demand={{
@@ -2058,44 +2077,53 @@ export function InfrastructureSection({
                     hasNodeData &&
                     nodePools.some((pool) => pool.nodePool) && (
                       <div className="border-t border-gray-100 pt-3 mb-3 space-y-2">
-                        {nodePools.map((pool) => (
-                          <div
-                            key={pool.nodePool || 'all'}
-                            className="rounded border border-gray-100 px-2.5 py-2"
-                          >
-                            <div className="text-xs font-medium text-gray-700">
-                              {pool.nodePool || 'Unassigned'}
+                        {nodePools.map((pool) => {
+                          const mobileCpuCap =
+                            pool.typeAgg.length === 0
+                              ? summarizeCpuPoolCapacity(pool)
+                              : null;
+                          return (
+                            <div
+                              key={pool.nodePool || 'all'}
+                              className="rounded border border-gray-100 px-2.5 py-2"
+                            >
+                              <div className="text-xs font-medium text-gray-700">
+                                {pool.nodePool || 'Unassigned'}
+                              </div>
+                              <div className="text-[11px] text-gray-400">
+                                {pool.label} · {pool.nodes.length}{' '}
+                                {pool.nodes.length === 1 ? 'node' : 'nodes'}
+                                {pool.autoscaling &&
+                                  ` · ${pool.autoscaling.min_nodes} min · ${pool.autoscaling.max_nodes} max`}
+                                {pool.instanceType && ` · ${pool.instanceType}`}{' '}
+                                ·{' '}
+                                {formatCpu(
+                                  calculateAggregatedResource(
+                                    pool.nodes,
+                                    'cpu_count',
+                                    true
+                                  )
+                                )}{' '}
+                                CPU ·{' '}
+                                {formatMemory(
+                                  calculateAggregatedResource(
+                                    pool.nodes,
+                                    'memory_gb',
+                                    true
+                                  )
+                                )}{' '}
+                                ·{' '}
+                                {pool.typeAgg.length > 0
+                                  ? pool.typeAgg
+                                      .map((gpu) => gpu.gpu_name)
+                                      .join(', ')
+                                  : mobileCpuCap
+                                    ? `${mobileCpuCap.cpu_free.toLocaleString()} of ${mobileCpuCap.cpu_total.toLocaleString()} vCPU free`
+                                    : 'Zero GPU'}
+                              </div>
                             </div>
-                            <div className="text-[11px] text-gray-400">
-                              {pool.label} · {pool.nodes.length}{' '}
-                              {pool.nodes.length === 1 ? 'node' : 'nodes'}
-                              {pool.autoscaling &&
-                                ` · ${pool.autoscaling.min_nodes} min · ${pool.autoscaling.max_nodes} max`}
-                              {pool.instanceType && ` · ${pool.instanceType}`} ·{' '}
-                              {formatCpu(
-                                calculateAggregatedResource(
-                                  pool.nodes,
-                                  'cpu_count',
-                                  true
-                                )
-                              )}{' '}
-                              CPU ·{' '}
-                              {formatMemory(
-                                calculateAggregatedResource(
-                                  pool.nodes,
-                                  'memory_gb',
-                                  true
-                                )
-                              )}{' '}
-                              ·{' '}
-                              {pool.typeAgg.length > 0
-                                ? pool.typeAgg
-                                    .map((gpu) => gpu.gpu_name)
-                                    .join(', ')
-                                : 'Zero GPU'}
-                            </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   {!isSSH && !isSlurm && hasNodeData && (
@@ -2344,38 +2372,51 @@ export function ContextDetails({
                   Available CPU Pools
                 </h4>
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {cpuPools.map(({ pool, summary }) => (
-                    <div
-                      key={pool.nodePool || 'cpu-pool'}
-                      className="p-3 bg-gray-50 rounded-md border border-gray-200 shadow-sm"
-                    >
-                      <div className="flex justify-between items-center mb-1.5 flex-wrap gap-1">
-                        <div className="font-medium text-gray-800 text-sm">
-                          {pool.nodePool || 'CPU jobs pool'}
-                          <span className="text-xs text-gray-500 ml-2">
-                            ({pool.nodes.length}{' '}
-                            {pool.nodes.length === 1 ? 'node' : 'nodes'})
-                          </span>
+                  {cpuPools.map(({ pool, summary }) => {
+                    const hasBounds =
+                      Number.isFinite(summary.cpu_min) &&
+                      Number.isFinite(summary.cpu_max);
+                    return (
+                      <div
+                        key={pool.nodePool || 'cpu-pool'}
+                        className="p-3 bg-gray-50 rounded-md border border-gray-200 shadow-sm"
+                      >
+                        <div className="flex justify-between items-baseline mb-1.5 flex-wrap gap-1">
+                          <div className="font-medium text-gray-800 text-sm">
+                            {pool.nodePool || 'CPU jobs pool'}
+                            <span className="text-xs text-gray-500 ml-2">
+                              ({pool.nodes.length}{' '}
+                              {pool.nodes.length === 1 ? 'node' : 'nodes'})
+                            </span>
+                          </div>
+                          <div className="text-right tabular-nums">
+                            <div className="text-xs font-medium">
+                              {summary.cpu_free.toLocaleString()} of{' '}
+                              {summary.cpu_total.toLocaleString()} vCPU free
+                            </div>
+                            {hasBounds && (
+                              <div className="text-[11px] text-gray-500">
+                                {summary.cpu_min.toLocaleString()} min ·{' '}
+                                {summary.cpu_max.toLocaleString()} max
+                              </div>
+                            )}
+                          </div>
                         </div>
-                        <span className="text-xs font-medium tabular-nums">
-                          {summary.cpu_free.toLocaleString()} of{' '}
-                          {summary.cpu_total.toLocaleString()} vCPU free
-                        </span>
+                        <div className="w-full">
+                          <CleanUtilizationBar
+                            gpu={{
+                              gpu_total: summary.cpu_total,
+                              gpu_free: summary.cpu_free,
+                              gpu_not_ready: summary.cpu_not_ready,
+                              gpu_max: summary.cpu_max,
+                            }}
+                            unit="vCPU"
+                            className="w-full"
+                          />
+                        </div>
                       </div>
-                      <div className="w-full">
-                        <CleanUtilizationBar
-                          gpu={{
-                            gpu_total: summary.cpu_total,
-                            gpu_free: summary.cpu_free,
-                            gpu_not_ready: summary.cpu_not_ready,
-                            gpu_max: summary.cpu_max,
-                          }}
-                          unit="vCPU"
-                          className="w-full"
-                        />
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             );

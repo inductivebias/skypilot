@@ -921,6 +921,8 @@ export async function getContextJobs(jobs) {
     // Count jobs per k8s context/ssh node pool/slurm cluster
     const contextStats = {};
     const nodeJobSets = {};
+    const pendingJobSets = {};
+    const unassignedJobSets = {};
 
     // Process jobs
     jobs.forEach((job, index) => {
@@ -932,19 +934,24 @@ export async function getContextJobs(jobs) {
             clusters: 0,
             jobs: 0,
             pendingJobs: 0,
+            unassignedJobs: 0,
             jobIdsByNode: {},
           };
           nodeJobSets[contextKey] = {};
+          pendingJobSets[contextKey] = new Set();
+          unassignedJobSets[contextKey] = new Set();
         }
         contextStats[contextKey].jobs += 1;
-        if (PENDING_MANAGED_JOB_STATUSES.has(job.status)) {
-          contextStats[contextKey].pendingJobs += 1;
-        }
         const jobKey = job.id ?? job.job_id ?? `row-${index}`;
         const nodeNames = (job.node_names || '')
           .split(',')
           .map((name) => name.trim())
           .filter(Boolean);
+        if (PENDING_MANAGED_JOB_STATUSES.has(job.status)) {
+          pendingJobSets[contextKey].add(jobKey);
+        } else if (nodeNames.length === 0) {
+          unassignedJobSets[contextKey].add(jobKey);
+        }
         nodeNames.forEach((nodeName) => {
           if (!nodeJobSets[contextKey][nodeName]) {
             nodeJobSets[contextKey][nodeName] = new Set();
@@ -955,6 +962,9 @@ export async function getContextJobs(jobs) {
     });
 
     Object.entries(nodeJobSets).forEach(([contextKey, byNode]) => {
+      contextStats[contextKey].pendingJobs = pendingJobSets[contextKey].size;
+      contextStats[contextKey].unassignedJobs =
+        unassignedJobSets[contextKey].size;
       contextStats[contextKey].jobIdsByNode = Object.fromEntries(
         Object.entries(byNode).map(([nodeName, ids]) => [
           nodeName,

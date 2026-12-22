@@ -813,6 +813,110 @@ it('shows vCPU allocation, per-pool demand, and CPU summary for busy CPU pools',
   expect(screen.getByText('1 job')).toBeInTheDocument();
 });
 
+it('avoids duplicate job counts on single-pool contexts and 0-job queue lines', () => {
+  const activeContext = 'cks-prod-rno2a';
+  const queuedContext = 'cks-use06a';
+  render(
+    <InfrastructureSection
+      title="Kubernetes"
+      isLoading={false}
+      isDataLoaded={true}
+      contexts={[activeContext, queuedContext]}
+      gpus={[
+        {
+          gpu_name: 'H100',
+          gpu_total: 8,
+          gpu_free: 0,
+          gpu_not_ready: 0,
+          gpu_min: 8,
+          gpu_max: 168,
+        },
+      ]}
+      groupedPerContextGPUs={{
+        [activeContext]: [
+          {
+            context: activeContext,
+            node_pool: '8xh100-reserve',
+            gpu_name: 'H100',
+            gpu_total: 8,
+            gpu_free: 0,
+            gpu_not_ready: 0,
+          },
+        ],
+        [queuedContext]: [
+          {
+            context: queuedContext,
+            node_pool: 'flourish-h100-spot',
+            gpu_name: 'H100',
+            gpu_total: 0,
+            gpu_free: 0,
+            gpu_not_ready: 0,
+            gpu_min: 0,
+            gpu_max: 160,
+          },
+        ],
+      }}
+      groupedPerNodeGPUs={{
+        [activeContext]: [
+          {
+            node_name: 'g7354ac',
+            node_pool: '8xh100-reserve',
+            gpu_name: 'H100',
+            gpu_total: 8,
+            gpu_free: 0,
+            cpu_count: 128,
+            cpu_free: 64,
+            memory_gb: 1024,
+          },
+        ],
+        [queuedContext]: [],
+      }}
+      handleContextClick={() => {}}
+      jobsData={{
+        [`kubernetes/${activeContext}`]: {
+          jobs: 2,
+          pendingJobs: 0,
+          unassignedJobs: 0,
+          jobIdsByNode: { g7354ac: [1, 2] },
+        },
+        [`kubernetes/${queuedContext}`]: {
+          jobs: 0,
+          pendingJobs: 0,
+          unassignedJobs: 0,
+          jobIdsByNode: {},
+        },
+      }}
+      demandByContext={{
+        [activeContext]: { autoscalingCapacity: [] },
+        [queuedContext]: {
+          autoscalingCapacity: [
+            {
+              node_pool: 'flourish-h100-spot',
+              accelerator_type: 'H100',
+              accelerators_per_node: 8,
+              current_nodes: 0,
+              min_nodes: 0,
+              max_nodes: 20,
+              queued_nodes: 1,
+              in_progress_nodes: 0,
+            },
+          ],
+          capacityIssues: [],
+        },
+      }}
+      isJobsDataLoading={false}
+      loadedContexts={new Set([activeContext, queuedContext])}
+      isInitialLoad={false}
+    />
+  );
+
+  // Single-pool context shows "2 jobs" once (in Demand), not duplicated under Name.
+  expect(screen.getAllByText('2 jobs')).toHaveLength(1);
+  // Queued-only pool shows queue line without a redundant "0 jobs" label.
+  expect(screen.getByText('1 queued · 0 provisioning')).toBeInTheDocument();
+  expect(screen.queryByText('0 jobs')).not.toBeInTheDocument();
+});
+
 describe('CPU pool capacity helpers', () => {
   it('infers vCPU count from standard and custom GCP machine types', () => {
     expect(inferVcpuPerNode({ instanceType: 'n2d-standard-96' })).toBe(96);
