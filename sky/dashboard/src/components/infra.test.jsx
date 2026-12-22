@@ -1,5 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import {
+  aggregateCpuJobsCapacity,
   aggregateGPUsForContexts,
   buildNodeJobRows,
   ContextDetails,
@@ -7,10 +8,12 @@ import {
   getNodeJobInfrastructureOptions,
   GpuTypeSummaryStrip,
   groupKubernetesNodePools,
+  inferVcpuPerNode,
   InfrastructureSection,
   NodeJobHistory,
   paginateNodeJobRows,
   sortInfrastructureSections,
+  summarizeCpuPoolCapacity,
   summarizeDirectVMZones,
 } from '@/components/infra';
 import { getInfraContextHref } from '@/utils/infraUtils';
@@ -648,14 +651,259 @@ it('separates mixed GKE node pools into GPU, CPU jobs, and system capacity', () 
   expect(screen.getByLabelText('1 of 50 nodes')).toBeInTheDocument();
   expect(screen.getAllByText(idleCpuPool.node_pool)).toHaveLength(2);
   expect(screen.getAllByText(/n2d-standard-96/)).toHaveLength(2);
-  expect(screen.getByLabelText('0 of 8 nodes')).toBeInTheDocument();
+  expect(screen.getByLabelText('0 of 0 vCPU free')).toBeInTheDocument();
+  expect(screen.getAllByText('0 min · 768 max')).toHaveLength(2);
+  expect(screen.getAllByTitle('768 vCPU autoscaling headroom')).toHaveLength(2);
   expect(screen.getByTitle('1 current node')).toHaveClass('bg-green-600');
   expect(screen.getByTitle('49 autoscaling headroom')).toHaveClass(
     'bg-gray-400'
   );
 });
 
-it('reports a ready jobs-only node as healthy and shows its restriction', () => {
+it('shows vCPU allocation, per-pool demand, and CPU summary for busy CPU pools', () => {
+  const context = 'gke_flourish-gpu_us-central1-a_deploy-gke';
+  const cpuLargeNodes = Array.from({ length: 8 }, (_, index) => ({
+    node_name: `cpu-large-${index}`,
+    node_pool: 'deploy-gke-us-central1-cpu-large',
+    instance_type: 'n2d-standard-96',
+    autoscaling: {
+      node_pool: 'deploy-gke-us-central1-cpu-large',
+      current_nodes: 8,
+      min_nodes: 0,
+      max_nodes: 8,
+    },
+    gpu_name: '-',
+    gpu_total: 0,
+    gpu_free: 0,
+    cpu_count: 96,
+    cpu_free: 16,
+    memory_gb: 377.9,
+    memory_free_gb: 161.2,
+    is_ready: true,
+    is_cordoned: false,
+    taints: [
+      {
+        key: 'workload',
+        value: 'jobs',
+        effect: 'NoSchedule',
+        tolerated: false,
+      },
+    ],
+  }));
+  const nodes = [
+    {
+      node_name: 'system-node',
+      node_pool: 'default-pool',
+      gpu_name: '-',
+      gpu_total: 0,
+      gpu_free: 0,
+      cpu_count: 2,
+      cpu_free: 0,
+      memory_gb: 7.8,
+      memory_free_gb: 5.7,
+      taints: [],
+    },
+    {
+      node_name: 'gpu-node',
+      node_pool: 'deploy-a100-4',
+      instance_type: 'a2-highgpu-2g',
+      autoscaling: {
+        node_pool: 'deploy-a100-4',
+        current_nodes: 1,
+        min_nodes: 1,
+        max_nodes: 10,
+      },
+      gpu_name: 'A100',
+      gpu_total: 2,
+      gpu_free: 1,
+      cpu_count: 24,
+      cpu_free: 20,
+      memory_gb: 167,
+      memory_free_gb: 149.9,
+      taints: [],
+    },
+    {
+      node_name: 'cpu-small-0',
+      node_pool: 'deploy-gke-us-central1-cpu',
+      instance_type: 'e2-standard-16',
+      autoscaling: {
+        node_pool: 'deploy-gke-us-central1-cpu',
+        current_nodes: 1,
+        min_nodes: 1,
+        max_nodes: 50,
+      },
+      gpu_name: '-',
+      gpu_total: 0,
+      gpu_free: 0,
+      cpu_count: 16,
+      cpu_free: 16,
+      memory_gb: 62.8,
+      memory_free_gb: 62.2,
+      taints: [
+        {
+          key: 'workload',
+          value: 'jobs',
+          effect: 'NoSchedule',
+          tolerated: false,
+        },
+      ],
+    },
+    ...cpuLargeNodes,
+  ];
+  const gpus = [
+    {
+      context,
+      node_pool: 'deploy-a100-4',
+      gpu_name: 'A100',
+      gpu_total: 2,
+      gpu_free: 1,
+      gpu_not_ready: 0,
+      gpu_min: 2,
+      gpu_max: 20,
+      gpu_requestable_qty_per_node: 2,
+    },
+  ];
+  const jobIdsByNode = {
+    'gpu-node': [100],
+    'cpu-large-0': Array.from({ length: 20 }, (_, i) => 200 + i),
+    'cpu-large-1': Array.from({ length: 25 }, (_, i) => 300 + i),
+  };
+
+  render(
+    <InfrastructureSection
+      title="Kubernetes"
+      isLoading={false}
+      isDataLoaded={true}
+      contexts={[context]}
+      gpus={gpus}
+      groupedPerContextGPUs={{ [context]: gpus }}
+      groupedPerNodeGPUs={{ [context]: nodes }}
+      handleContextClick={() => {}}
+      jobsData={{
+        [`kubernetes/${context}`]: {
+          jobs: 57,
+          pendingJobs: 11,
+          jobIdsByNode,
+        },
+      }}
+      demandByContext={{ [context]: { autoscalingCapacity: [] } }}
+      isJobsDataLoading={false}
+      loadedContexts={new Set([context])}
+      isInitialLoad={false}
+    />
+  );
+
+  // Top summary strip includes aggregated CPU (jobs) excluding default-pool.
+  expect(screen.getByText('CPU (jobs)')).toBeInTheDocument();
+  expect(screen.getByText(/144/)).toBeInTheDocument();
+  expect(screen.getByText('16 min · 1,568 max')).toBeInTheDocument();
+
+  // Busy cpu-large pool shows allocated yellow + free green vCPUs, not 100% green.
+  expect(screen.getByLabelText('128 of 768 vCPU free')).toBeInTheDocument();
+  expect(screen.getByText('0 min · 768 max')).toBeInTheDocument();
+  expect(screen.getAllByTitle('640 vCPU allocated')[0]).toHaveClass(
+    'bg-yellow-500'
+  );
+  expect(screen.getByTitle('128 vCPU free')).toHaveClass('bg-green-600');
+  expect(screen.queryByTitle(/vCPU not ready/)).not.toBeInTheDocument();
+
+  // Demand is attributed per pool, with context total under the context name.
+  expect(screen.getByText('57 jobs · 11 pending')).toBeInTheDocument();
+  expect(screen.getByText('45 jobs')).toBeInTheDocument();
+  expect(screen.getByText('1 job')).toBeInTheDocument();
+});
+
+describe('CPU pool capacity helpers', () => {
+  it('infers vCPU count from standard and custom GCP machine types', () => {
+    expect(inferVcpuPerNode({ instanceType: 'n2d-standard-96' })).toBe(96);
+    expect(inferVcpuPerNode({ instanceType: 'e2-standard-16' })).toBe(16);
+    expect(inferVcpuPerNode({ instanceType: 'n2-custom-8-16384' })).toBe(8);
+    expect(inferVcpuPerNode({ instanceType: 'unknown-machine' })).toBeNull();
+  });
+
+  it('marks cordoned or non-jobs-tainted CPU nodes not ready while keeping workload=jobs healthy', () => {
+    const summary = summarizeCpuPoolCapacity({
+      nodes: [
+        {
+          cpu_count: 96,
+          cpu_free: 16,
+          is_ready: true,
+          is_cordoned: false,
+          taints: [
+            {
+              key: 'workload',
+              value: 'jobs',
+              effect: 'NoSchedule',
+              tolerated: false,
+            },
+          ],
+        },
+        {
+          cpu_count: 96,
+          cpu_free: 96,
+          is_ready: true,
+          is_cordoned: true,
+          taints: [],
+        },
+      ],
+      autoscaling: { min_nodes: 0, max_nodes: 4 },
+    });
+
+    expect(summary).toEqual({
+      cpu_total: 192,
+      cpu_free: 16,
+      cpu_used: 80,
+      cpu_not_ready: 96,
+      cpu_min: 0,
+      cpu_max: 384,
+    });
+  });
+
+  it('aggregates schedulable CPU jobs pools and excludes system pools', () => {
+    const context = 'gke-cluster';
+    const summary = aggregateCpuJobsCapacity(
+      [context],
+      { [context]: [] },
+      {
+        [context]: [
+          {
+            node_name: 'sys-0',
+            node_pool: 'default-pool',
+            cpu_count: 4,
+            cpu_free: 0,
+            taints: [],
+          },
+          {
+            node_name: 'cpu-0',
+            node_pool: 'cpu-jobs',
+            cpu_count: 16,
+            cpu_free: 12,
+            autoscaling: { min_nodes: 1, max_nodes: 10 },
+            taints: [
+              {
+                key: 'workload',
+                value: 'jobs',
+                effect: 'NoSchedule',
+                tolerated: false,
+              },
+            ],
+          },
+        ],
+      },
+      { [context]: { autoscalingCapacity: [] } }
+    );
+
+    expect(summary).toEqual({
+      cpu_total: 16,
+      cpu_free: 12,
+      cpu_not_ready: 0,
+      cpu_min: 16,
+      cpu_max: 160,
+    });
+  });
+});
+
+it('reports a ready jobs-only node as healthy and shows CPU pool capacity', () => {
   render(
     <ContextDetails
       contextName="gke_project_us-central1-a_cluster"
@@ -663,9 +911,12 @@ it('reports a ready jobs-only node as healthy and shows its restriction', () => 
       nodesInContext={[
         {
           node_name: 'cpu-jobs-node',
+          node_pool: 'deploy-gke-us-central1-cpu-large',
           gpu_name: '-',
           gpu_total: 0,
           gpu_free: 0,
+          cpu_count: 96,
+          cpu_free: 16,
           is_ready: true,
           is_cordoned: false,
           taints: [
@@ -683,6 +934,8 @@ it('reports a ready jobs-only node as healthy and shows its restriction', () => 
 
   expect(screen.getByText('Healthy')).toBeInTheDocument();
   expect(screen.getByText('NoSchedule: workload=jobs')).toBeInTheDocument();
+  expect(screen.getByText('Available CPU Pools')).toBeInTheDocument();
+  expect(screen.getByText('16 of 96 vCPU free')).toBeInTheDocument();
 });
 
 describe('node job history', () => {
@@ -820,6 +1073,19 @@ describe('node job history', () => {
       expect.objectContaining({ id: 50, status: 'RUNNING' }),
     ]);
     expect(node.job_history).toEqual([]);
+  });
+
+  it('shows starting and setting-up jobs as current node consumers', () => {
+    const active = [
+      { ...jobs[0], id: 60, status: 'STARTING' },
+      { ...jobs[0], id: 61, status: 'SETTING_UP' },
+    ];
+
+    const [node] = buildNodeJobRows(active, context, nodes);
+    expect(node.current_jobs.map((job) => job.status).sort()).toEqual([
+      'SETTING_UP',
+      'STARTING',
+    ]);
   });
 
   it('does not show a recovering job as a current GPU consumer', () => {

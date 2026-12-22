@@ -1,6 +1,7 @@
 import { apiClient } from '@/data/connectors/client';
 import {
   getContextGPUData,
+  getContextJobs,
   getDirectVMInventory,
   summarizeKubernetesDemand,
 } from '@/data/connectors/infra';
@@ -282,5 +283,43 @@ describe('getDirectVMInventory', () => {
       errors: [],
     });
     expect(apiClient.get).toHaveBeenCalledWith('/direct_vm_inventory');
+  });
+});
+
+describe('getContextJobs', () => {
+  it('attributes active jobs to nodes and tracks pending jobs per context', async () => {
+    const stats = await getContextJobs([
+      {
+        id: 101,
+        cloud: 'Kubernetes',
+        region: 'gke-cluster',
+        status: 'RUNNING',
+        node_names: 'cpu-node-1, cpu-node-2',
+      },
+      {
+        id: 101,
+        cloud: 'Kubernetes',
+        region: 'gke-cluster',
+        status: 'RUNNING',
+        node_names: 'cpu-node-1',
+      },
+      {
+        id: 102,
+        cloud: 'Kubernetes',
+        region: 'gke-cluster',
+        status: 'PENDING',
+        node_names: '',
+      },
+    ]);
+
+    expect(stats['kubernetes/gke-cluster']).toEqual({
+      clusters: 0,
+      jobs: 3,
+      pendingJobs: 1,
+      jobIdsByNode: {
+        'cpu-node-1': [101],
+        'cpu-node-2': [101],
+      },
+    });
   });
 });

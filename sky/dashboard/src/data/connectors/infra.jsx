@@ -914,21 +914,53 @@ async function getKubernetesPerNodeGPUs(context) {
   }
 }
 
+const PENDING_MANAGED_JOB_STATUSES = new Set(['PENDING', 'SUBMITTED', 'INIT']);
+
 export async function getContextJobs(jobs) {
   try {
     // Count jobs per k8s context/ssh node pool/slurm cluster
     const contextStats = {};
+    const nodeJobSets = {};
 
     // Process jobs
-    jobs.forEach((job) => {
+    jobs.forEach((job, index) => {
       const contextKey = buildContextStatsKeyFromCloud(job.cloud, job.region);
 
       if (contextKey) {
         if (!contextStats[contextKey]) {
-          contextStats[contextKey] = { clusters: 0, jobs: 0 };
+          contextStats[contextKey] = {
+            clusters: 0,
+            jobs: 0,
+            pendingJobs: 0,
+            jobIdsByNode: {},
+          };
+          nodeJobSets[contextKey] = {};
         }
         contextStats[contextKey].jobs += 1;
+        if (PENDING_MANAGED_JOB_STATUSES.has(job.status)) {
+          contextStats[contextKey].pendingJobs += 1;
+        }
+        const jobKey = job.id ?? job.job_id ?? `row-${index}`;
+        const nodeNames = (job.node_names || '')
+          .split(',')
+          .map((name) => name.trim())
+          .filter(Boolean);
+        nodeNames.forEach((nodeName) => {
+          if (!nodeJobSets[contextKey][nodeName]) {
+            nodeJobSets[contextKey][nodeName] = new Set();
+          }
+          nodeJobSets[contextKey][nodeName].add(jobKey);
+        });
       }
+    });
+
+    Object.entries(nodeJobSets).forEach(([contextKey, byNode]) => {
+      contextStats[contextKey].jobIdsByNode = Object.fromEntries(
+        Object.entries(byNode).map(([nodeName, ids]) => [
+          nodeName,
+          Array.from(ids),
+        ])
+      );
     });
 
     return contextStats;
