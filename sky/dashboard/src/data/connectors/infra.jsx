@@ -914,21 +914,64 @@ async function getKubernetesPerNodeGPUs(context) {
   }
 }
 
+const PENDING_MANAGED_JOB_STATUSES = new Set(['PENDING', 'SUBMITTED', 'INIT']);
+
 export async function getContextJobs(jobs) {
   try {
     // Count jobs per k8s context/ssh node pool/slurm cluster
     const contextStats = {};
+    const nodeJobSets = {};
+    const pendingJobSets = {};
+    const unassignedJobSets = {};
 
     // Process jobs
-    jobs.forEach((job) => {
+    jobs.forEach((job, index) => {
       const contextKey = buildContextStatsKeyFromCloud(job.cloud, job.region);
 
       if (contextKey) {
         if (!contextStats[contextKey]) {
-          contextStats[contextKey] = { clusters: 0, jobs: 0 };
+          contextStats[contextKey] = {
+            clusters: 0,
+            jobs: 0,
+            pendingJobs: 0,
+            unassignedJobs: 0,
+            jobIdsByNode: {},
+          };
+          nodeJobSets[contextKey] = {};
+          pendingJobSets[contextKey] = new Set();
+          unassignedJobSets[contextKey] = new Set();
         }
         contextStats[contextKey].jobs += 1;
+        const jobKey = job.id ?? job.job_id ?? `row-${index}`;
+        const nodeNames = (job.node_names || '')
+          .split(',')
+          .map((name) => name.trim())
+          .filter(Boolean);
+        if (PENDING_MANAGED_JOB_STATUSES.has(job.status)) {
+          pendingJobSets[contextKey].add(jobKey);
+        } else if (nodeNames.length === 0) {
+          unassignedJobSets[contextKey].add(jobKey);
+        } else {
+          nodeNames.forEach((nodeName) => {
+            if (!nodeJobSets[contextKey][nodeName]) {
+              nodeJobSets[contextKey][nodeName] = new Set();
+            }
+            nodeJobSets[contextKey][nodeName].add(jobKey);
+          });
+        }
       }
+    });
+
+    Object.entries(nodeJobSets).forEach(([contextKey, byNode]) => {
+      contextStats[contextKey].pendingJobs = pendingJobSets[contextKey].size;
+      contextStats[contextKey].unassignedJobs =
+        unassignedJobSets[contextKey].size;
+      contextStats[contextKey].jobIdsByNode = Object.fromEntries(
+        Object.entries(byNode).map(([nodeName, ids]) => [
+          nodeName,
+          Array.from(ids),
+        ])
+      );
     });
 
     return contextStats;
