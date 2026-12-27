@@ -626,6 +626,30 @@ class JobsQueueBody(RequestBody):
     job_ids: Optional[List[int]] = None
 
 
+# FL:START
+MAX_INVENTORY_IDS = 10000
+
+
+class JobsInventoryBody(BasePayload):
+    """One read of active tasks, tracked job IDs and recent submissions."""
+    model_config = pydantic.ConfigDict(extra='forbid', strict=True)
+    job_ids: List[pydantic.PositiveInt] = pydantic.Field(
+        max_length=MAX_INVENTORY_IDS)
+    submitted_after: pydantic.FiniteFloat
+    # Only used on servers configured for legacy client-supplied identity.
+    user_id: Optional[str] = None
+
+    @pydantic.field_validator('job_ids')
+    @classmethod
+    def validate_job_ids(cls, ids: List[int]) -> List[int]:
+        if any(i >= 2**63 for i in ids):
+            raise ValueError('Job ID exceeds signed 64-bit range.')
+        return ids
+
+
+# FL:END
+
+
 class JobsQueueV2Body(RequestBody):
     """The request body for the jobs queue endpoint."""
     refresh: bool = False

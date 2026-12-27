@@ -18,6 +18,14 @@ from sky.server.requests import role_filter
 from sky.skylet import constants
 from sky.utils import common
 
+# FL:START
+# isort: split
+from sky.jobs import state as managed_job_state
+from sky.server import common as server_common
+from sky.workspaces import core as workspaces_core
+
+# FL:END
+
 logger = sky_logging.init_logger(__name__)
 
 router = fastapi.APIRouter()
@@ -88,6 +96,47 @@ async def queue(
         request_cluster_name=common.JOB_CONTROLLER_NAME,
         auth_user=request.state.auth_user,
     )
+
+
+# FL:START
+@router.post('/inventory/v1')
+def inventory(request: fastapi.Request,
+              body: payloads.JobsInventoryBody) -> dict:
+    """Read the caller's visible tasks directly on the consolidated controller.
+
+    Frequent scheduler polls need only the current task state. Resolve the
+    caller's workspaces and query the local database without creating a
+    persistent request or requiring a second call to fetch the result.
+    """
+    # A remote controller owns a different database. Reading the local one
+    # could falsely declare a running job absent and trigger a second launch.
+    if not managed_jobs_utils.is_consolidation_mode():
+        raise fastapi.HTTPException(status_code=503,
+                                    detail='Local jobs controller required.')
+    # As in prepare_request_async, an authenticated user always wins. Avoid
+    # inheriting the API server process's workspace access on a sync read.
+    user = request.state.auth_user
+    user_id = user.id if user is not None else body.user_id
+    if not user_id or getattr(request.state, 'anonymous_user', False):
+        raise fastapi.HTTPException(status_code=401, detail='Missing identity.')
+    server_common.refresh_workspace_state_for_sync_handler()
+    workspaces = list(workspaces_core.workspaces_for_user(user_id))
+    # Losing visibility must stop reconciliation, just as queue_v2 does.
+    if not workspaces:
+        raise fastapi.HTTPException(status_code=403,
+                                    detail='No accessible workspaces.')
+    try:
+        jobs = managed_job_state.get_job_inventory(body.job_ids,
+                                                   body.submitted_after,
+                                                   workspaces)
+    except managed_job_state.InventoryTooLargeError as error:
+        raise fastapi.HTTPException(
+            status_code=413,
+            detail='Inventory exceeds snapshot limit.') from error
+    return {'jobs': jobs, 'count': len(jobs)}
+
+
+# FL:END
 
 
 @router.post('/queue/v2')
