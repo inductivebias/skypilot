@@ -127,6 +127,12 @@ _DEFAULT_VIEWER_ALLOWLIST = [
         'path': '/jobs/queue',
         'method': 'POST'
     },
+    # FL:START
+    {
+        'path': '/jobs/inventory/v1',
+        'method': 'POST'
+    },
+    # FL:END
     {
         'path': '/jobs/queue/v2',
         'method': 'POST'

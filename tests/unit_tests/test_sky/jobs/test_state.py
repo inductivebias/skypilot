@@ -1,8 +1,15 @@
 """Unit tests for sky.jobs.state."""
 import contextlib
 import time
+# FL:START
+from types import SimpleNamespace
+# FL:END
 from typing import Optional
 
+# FL:START
+import fastapi
+from fastapi import testclient
+# FL:END
 import filelock
 import pytest
 from sqlalchemy import create_engine
@@ -10,6 +17,9 @@ from sqlalchemy import orm
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from sky.jobs import state
+# FL:START
+from sky.jobs.server import server as jobs_server
+# FL:END
 from sky.jobs.state import ManagedJobStatus
 
 
@@ -550,3 +560,118 @@ def test_get_nonterminal_job_ids_by_pool_grouped_all_terminal(
                   cluster_name='replica-x')
     _new_pool_job(engine, pool='pool-done', status=ManagedJobStatus.FAILED)
     assert not state.get_nonterminal_job_ids_by_pool_grouped('pool-done')
+
+
+# FL:START
+@pytest.fixture(name='inventory_db')
+def _inventory_db(request):
+    engine = request.getfixturevalue('_mock_managed_jobs_db_conn')
+    # Completed predecessors match by ID (job 1) or time (job 3). Their
+    # active successors must stay last, even before submission (PENDING).
+    rows = [
+        (1, 0, 'SUCCEEDED', 1),
+        (1, 1, 'RUNNING', 50),
+        (2, 0, 'CANCELLED', None),
+        (3, 0, 'SUCCEEDED', 50),
+        (3, 1, 'PENDING', None),
+        (3002, 0, 'SUCCEEDED', 50),
+        (5, 0, 'RECOVERING', 1),
+        (6, 0, 'RUNNING', 51),
+        (3001, 0, 'FAILED', 1),
+    ]
+    with engine.begin() as conn:
+        for job_id, task_id, status, submitted_at in rows:
+            if task_id == 0:
+                conn.execute(state.job_info_table.insert().values(
+                    spot_job_id=job_id,
+                    name=f'job-{job_id}',
+                    workspace='private' if job_id == 6 else 'visible'))
+            conn.execute(state.spot_table.insert().values(
+                spot_job_id=job_id,
+                task_id=task_id,
+                status=status,
+                submitted_at=submitted_at))
+    return engine
+
+
+@pytest.mark.parametrize('tracked', [[], list(range(1, 3001))],
+                         ids=['empty', '3000'])
+def test_inventory_snapshot(inventory_db, tracked):
+    statements = []
+    state.sqlalchemy.event.listen(
+        inventory_db, 'before_cursor_execute',
+        lambda _c, _cur, sql, *_: statements.append(sql))
+    jobs = state.get_job_inventory(tracked, 50., ['visible'])
+    assert len(statements) == 1
+    expected = [(5, 'RECOVERING'), (3, 'SUCCEEDED'), (3, 'PENDING')]
+    if tracked:
+        expected.append((1, 'SUCCEEDED'))
+    expected.append((1, 'RUNNING'))
+    if tracked:
+        expected.append((2, 'CANCELLED'))
+    expected.append((3002, 'SUCCEEDED'))
+    assert jobs == [
+        dict(job_id=i,
+             job_name=f'job-{i}',
+             status=status,
+             current_cluster_name=None) for i, status in expected
+    ]
+    assert not state.get_job_inventory(tracked, 50., [])
+
+
+@pytest.mark.usefixtures('inventory_db')
+def test_inventory_http(monkeypatch):
+    app = fastapi.FastAPI()
+    app.include_router(jobs_server.router, prefix='/jobs')
+    user = SimpleNamespace(id='private')
+
+    @app.middleware('http')
+    async def identity(request, call_next):
+        request.state.auth_user = user
+        return await call_next(request)
+
+    monkeypatch.setattr(jobs_server.managed_jobs_utils, 'is_consolidation_mode',
+                        lambda: True)
+    monkeypatch.setattr(jobs_server.server_common,
+                        'refresh_workspace_state_for_sync_handler',
+                        lambda: None)
+    monkeypatch.setattr(jobs_server.workspaces_core, 'workspaces_for_user',
+                        lambda uid: {uid: {}})
+    client = testclient.TestClient(app)
+    url = '/jobs/inventory/v1'
+    body = dict(user_id='other', job_ids=[], submitted_after=1.)
+    result = client.post(url, json=body)
+    assert result.status_code == 200
+    expected = dict(job_id=6,
+                    job_name='job-6',
+                    status='RUNNING',
+                    current_cluster_name=None)
+    assert result.json() == {'count': 1, 'jobs': [expected]}
+    for invalid in (dict(job_ids=[True]), dict(job_ids=[-1]),
+                    dict(job_ids=[2**63]),
+                    dict(job_ids=[1] *
+                         (jobs_server.payloads.MAX_INVENTORY_IDS + 1)),
+                    dict(submitted_after='nan'), dict(refresh=True)):
+        assert client.post(url, json={**body, **invalid}).status_code == 422
+    # Exercise both limits with a historical cutoff. Neither may return a
+    # successful partial response even when some rows fit.
+    for limit, value in [('MAX_INVENTORY_TASKS', 1),
+                         ('MAX_INVENTORY_BYTES', 200)]:
+        with monkeypatch.context() as patch:
+            patch.setattr(state, limit, value)
+            user = SimpleNamespace(id='visible')
+            assert client.post(url, json={
+                **body, 'submitted_after': -60.
+            }).status_code == 413
+    user = None
+    assert client.post(url, json=body).json() == {'jobs': [], 'count': 0}
+    monkeypatch.setattr(jobs_server.workspaces_core, 'workspaces_for_user',
+                        lambda uid: {})
+    assert client.post(url, json=body).status_code == 403
+    assert client.post(url, json={**body, 'user_id': None}).status_code == 401
+    monkeypatch.setattr(jobs_server.managed_jobs_utils, 'is_consolidation_mode',
+                        lambda: False)
+    assert client.post(url, json=body).status_code == 503
+
+
+# FL:END

@@ -10,7 +10,9 @@ from sky.skylet import constants
 # based on version info is needed.
 # For more details and code guidelines, refer to:
 # https://docs.skypilot.co/en/latest/developers/CONTRIBUTING.html#backward-compatibility-guidelines
-API_VERSION = 63  # Kubernetes node-pool identity in node snapshots
+# FL:START
+API_VERSION = 64  # Single-snapshot managed job inventory
+# FL:END
 
 # The minimum peer API version that the code should still work with.
 # Notes (dev):

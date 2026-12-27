@@ -1509,6 +1509,89 @@ def get_managed_jobs_highest_priority() -> int:
             0] is not None else constants.MIN_PRIORITY
 
 
+# FL:START
+# One unresolved launch can extend the cutoff to the start of history.
+# Bound the read even when the caller tracks only a single job.
+MAX_INVENTORY_TASKS = 100000
+MAX_INVENTORY_BYTES = 24 * 1024 * 1024  # Three legacy 8 MiB frames.
+_INVENTORY_BATCH = 256
+
+
+class InventoryTooLargeError(Exception):
+    """A partial inventory would hide live jobs from the scheduler."""
+
+
+def get_job_inventory(job_ids: List[int], submitted_after: float,
+                      accessible_workspaces: List[str]) -> List[Dict[str, Any]]:
+    """Return each visible task once, even if several filters select it.
+
+    A job can finish between independent reads. One SQL statement observes
+    active tasks, tracked IDs and recent submissions at the same instant.
+    The first matching filter sets the job order. Within each job, keep
+    pipeline order so a completed prefix cannot hide the active task.
+    """
+    task = spot_table.c
+    info = job_info_table.c
+    # spot.job_id is the task primary key. Deduplicating by spot_job_id
+    # would hide conflicting tasks of a pipeline from the scheduler.
+    active = [s.value for s in ManagedJobStatus if not s.is_terminal()]
+    matches = sqlalchemy.union_all(
+        sqlalchemy.select(task.job_id,
+                          sqlalchemy.literal(0).label('priority')).where(
+                              task.status.in_(active)),
+        sqlalchemy.select(task.job_id, sqlalchemy.literal(1)).where(
+            task.spot_job_id.in_(job_ids)),
+        sqlalchemy.select(
+            task.job_id,
+            sqlalchemy.literal(2)).where(task.submitted_at >= submitted_after),
+    ).subquery()
+    # Keep the first occurrence in queue_v2 filter order. Like queue_v2,
+    # include pending tasks without a timestamp through the active filter.
+    selected = sqlalchemy.select(
+        matches.c.job_id,
+        sqlalchemy.func.min(matches.c.priority).label('priority')).group_by(
+            matches.c.job_id).subquery()
+    # A running second task matches the active filter, while its finished
+    # predecessor may only match by ID or time. Keep both in the same bucket.
+    job_priority = sqlalchemy.func.min(
+        selected.c.priority).over(partition_by=task.spot_job_id)
+    query = sqlalchemy.select(
+        task.spot_job_id.label('job_id'),
+        sqlalchemy.func.coalesce(info.name, task.task_name).label('job_name'),
+        task.status,
+        info.current_cluster_name,
+    ).select_from(
+        selected.join(spot_table, selected.c.job_id == task.job_id).join(
+            job_info_table, task.spot_job_id == info.spot_job_id)).where(
+                info.workspace.in_(accessible_workspaces)).order_by(
+                    job_priority, task.spot_job_id.desc(), task.task_id)
+    # Fetch bounded batches from one statement. The extra row detects
+    # overflow without a separate count that could observe a later state.
+    query = query.limit(MAX_INVENTORY_TASKS + 1)
+    query = query.execution_options(yield_per=_INVENTORY_BATCH)
+    jobs: List[Dict[str, Any]] = []
+    # Reserve the JSON envelope, including count and delimiters.
+    remaining = MAX_INVENTORY_BYTES - 32
+    with orm.Session(_db_manager.get_engine()) as session:
+        for rows in session.execute(query).mappings().partitions(
+                _INVENTORY_BATCH):
+            if len(jobs) + len(rows) > MAX_INVENTORY_TASKS:
+                raise InventoryTooLargeError
+            batch = [dict(row) for row in rows]
+            # Use the same compact UTF-8 encoding as the HTTP response.
+            # Subtract one bracket to allow a comma between batches.
+            remaining -= len(
+                json.dumps(batch, ensure_ascii=False,
+                           separators=(',', ':')).encode()) - 1
+            if remaining < 0:
+                raise InventoryTooLargeError
+            jobs.extend(batch)
+    return jobs
+
+
+# FL:END
+
+
 def build_managed_jobs_with_filters_no_status_query(
     fields: Optional[List[str]] = None,
     job_ids: Optional[List[int]] = None,
