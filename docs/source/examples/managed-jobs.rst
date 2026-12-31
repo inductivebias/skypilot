@@ -274,6 +274,19 @@ In many cases, you'll want jobs to automatically restart on application errors t
 
 This will restart the job, up to 3 times (for a total of 4 attempts), if your code has any non-zero exit code. Each restart runs on a newly provisioned temporary cluster.
 
+Delegating recovery to the caller
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use :code:`resources.job_recovery.strategy: NONE` when an external controller owns replacement jobs and each execution must keep its original identity. This strategy permits one initial launch and never relaunches the workload after an interrupted launch, infrastructure failure or controller recovery. A failed launch or requested recovery ends through the existing failure and cleanup flow; a new execution requires a new managed job submission.
+
+.. code-block:: yaml
+
+  resources:
+    job_recovery:
+      strategy: NONE
+
+Do not combine :code:`NONE` with a nonzero :code:`max_restarts_on_errors` or nonempty :code:`recover_on_exit_codes`; these conflicting settings are rejected. Ordinary application failures keep their existing classification. The default recovery strategy is unchanged. External controllers must confirm cleanup before replacing an interrupted worker and retain a bounded retry budget across their replacement jobs.
+
 Recovering on specific exit codes
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
